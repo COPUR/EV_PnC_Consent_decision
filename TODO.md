@@ -1,0 +1,6 @@
+# EV_PnC_Consent_decision — Active TODO Checklist
+
+- [x] Implement Java 26 + Spring Boot 4.1.2 Roaming PDP (`com.evpnc.consent.decision`) with zero Kotlin.
+- [x] Verify `ConsentDecisionService`, MockMvc integration tests, Actuator probes, and 2,000-eval `p95 <= 50 ms` test via `./gradlew clean check --no-daemon`.
+- [x] Add SHA-pinned `.github/workflows/ci.yml`, pinned `.github/workflows/auditor.yml`, `.github/CODEOWNERS`, `CLAUDE.md`, non-root `Dockerfile`, and `.gitignore` guardrails.
+- [ ] Wire live Kafka consumer/producer adapters and Redis L2 cache in Wave 2.

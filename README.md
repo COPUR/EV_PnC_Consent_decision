@@ -1,40 +1,37 @@
 # EV_PnC_Consent_decision
 
-Roaming decision point (PDP): allow/deny for (driver, hub, purpose) at p95 ≤ 50 ms, fail closed.
+Fail-closed Roaming Policy Decision Point (PDP) evaluating `(tenantId, driverRef, hubId, purposeCode, requestedDataCategories)` at `p95 <= 50 ms` (`RC-GATE-001`, `RC-GATE-002`, `RC-GATE-003`, `RC-SFG-001`, `RC-NFR-001`).
 
-Part of the **EV Owners Roaming Consent** project: a central, neutral consent registry and decision point for EV owners' roaming data (which hub may receive which data, for which purpose, under which KVKK safeguard). Repo family plan: `repo-plan/consent/README.md` in the project files.
+Part of the **EV Owners Roaming Consent** project: a central, neutral consent registry and decision point for EV owners' roaming data (which hub may receive which data, for which purpose, under which KVKK safeguard).
 
-## Scope
+## Architecture & Capabilities
 
-- Read model built from grant and safeguard events (CQRS)
-- Local in-memory cache + Redis, invalidated by revocation events
-- Every decision written asynchronously to the audit trail
-- Load test at 2× target (1,000 → 2,000 decisions/s)
+- **CQRS Read Model (`com.evpnc.consent.decision.projection`)**: `ConsentReadModelStore` stores monotonic-versioned `GrantProjection` and `SafeguardProjection` records ingested via `POST /v1/projections/grants` and `POST /v1/projections/safeguards`.
+- **Bounded TTL/LRU Cache (`com.evpnc.consent.decision.cache`)**: `BoundedDecisionCache` caches `ALLOW` decisions up to `min(ttl, grantExpiry, safeguardExpiry, 900s)` and immediately evicts entries on any grant revocation or safeguard suspension/revocation. `DENY` decisions are never cached (`Cache-Control: no-store`).
+- **Fail-Closed Evaluation (`com.evpnc.consent.decision.service`)**: `ConsentDecisionService` verifies active non-expired grant, requested data-category subset (`RC-GATE-003`), and active KVKK Art. 9 cross-border safeguard (`RC-SFG-001`), failing closed to `DENY` on missing, expired, revoked, or errored state.
+- **Async CloudEvents Audit Sink (`com.evpnc.consent.decision.audit`)**: Virtual-thread `AsyncDecisionAuditSink` emits `ev.consent.decision-logged.v1` events with `ADR-0010` CloudEvents headers without blocking the evaluation hot path.
+- **REST & Actuator API (`com.evpnc.consent.decision.api`)**:
+  - `POST /v1/decisions:evaluate` (requires `X-Tenant-Id`)
+  - `POST /v1/projections/grants` (requires `X-Tenant-Id`)
+  - `POST /v1/projections/safeguards` (requires `X-Tenant-Id`)
+  - `/actuator/health`, `/actuator/health/liveness`, `/actuator/health/readiness`
+  - `@RestControllerAdvice` `DecisionExceptionHandler` returning RFC 9457 `ProblemDetail` (`application/problem+json`).
 
-## Requirements
+## Tech Stack
 
-RC-GATE-002, RC-GATE-003, RC-NFR-001 (see `EV_PnC_Consent_docs`, specs from `roaming-consent/spec.md`)
+- Java 26 (`JavaLanguageVersion.of(26)`), Spring Boot `4.1.2`, Gradle `9.8.2`, Checkstyle (`maxWarnings = 0`), zero Kotlin (`ADR-0012 rev 0.4`).
 
-## Tech stack
+## Run and Test
 
-Kotlin, Spring Boot 3 (or Ktor), Redis
-
-## Infrastructure (BOM)
-
-Redis (cache), K8s HPA
-
-## Scaling
-
-Separate repo and deployable: hot read path with a different load profile and SLO than the registry; scales horizontally with no write dependency
+```bash
+./gradlew bootRun
+./gradlew clean check --no-daemon
+```
 
 ## Ownership
 
-Backend team B · Visibility: public · Wave 1: now (Phase 0–1, Nov 2026 – Feb 2027)
-
-## Status
-
-Scaffold only. Not production ready.
+Owning squad: **CON Consent** (`consent-agent`, Kaneo board `CON`) · Visibility: public · Wave 1.
 
 ## License
 
-Apache-2.0 (proposed)
+Apache-2.0
