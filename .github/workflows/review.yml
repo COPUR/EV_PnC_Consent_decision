@@ -17,9 +17,9 @@ concurrency:
 
 jobs:
   review:
-    uses: COPUR/EV_PNC_infra-modules/.github/workflows/ci-reviewer.yml@75c0a6eb365256c6f0f5100aba669653cb9f5db1 # EV_PNC_infra-modules
+    uses: COPUR/EV_PNC_infra-modules/.github/workflows/ci-reviewer.yml@f00e29f8dac1ac64220e071509e8bd3d220c6e66 # EV_PNC_infra-modules
     with:
-      reviewer-ref: 75c0a6eb365256c6f0f5100aba669653cb9f5db1 # same commit as above; selects the reviewer script
+      reviewer-ref: f00e29f8dac1ac64220e071509e8bd3d220c6e66 # same commit as above; selects the reviewer script
       req-id-pattern: "RC-[0-9]+" # requirement ID in PR titles in EV_PnC_Consent_* repos
     secrets:
       anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}

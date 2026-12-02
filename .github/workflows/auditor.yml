@@ -17,10 +17,11 @@ permissions:
 
 jobs:
   audit:
-    uses: COPUR/EV_PNC_infra-modules/.github/workflows/ci-auditor.yml@100b612f3552db6f029b35d31c4b50bc83cf3742 # EV_PNC_infra-modules
+    uses: COPUR/EV_PNC_infra-modules/.github/workflows/ci-auditor.yml@f00e29f8dac1ac64220e071509e8bd3d220c6e66 # EV_PNC_infra-modules
     with:
       public: true
-      auditor-ref: 100b612f3552db6f029b35d31c4b50bc83cf3742 # same commit as above; selects the scripts the workflow runs
+      forbid-python: true
+      auditor-ref: f00e29f8dac1ac64220e071509e8bd3d220c6e66 # same commit as above; selects the scripts the workflow runs
 
   approve:
     needs: audit
@@ -30,7 +31,7 @@ jobs:
       pull-requests: write # merge
       statuses: write # publish the ci-approver verdict
       checks: read
-    uses: COPUR/EV_PNC_infra-modules/.github/workflows/ci-approver.yml@100b612f3552db6f029b35d31c4b50bc83cf3742 # EV_PNC_infra-modules
+    uses: COPUR/EV_PNC_infra-modules/.github/workflows/ci-approver.yml@f00e29f8dac1ac64220e071509e8bd3d220c6e66 # EV_PNC_infra-modules
     with:
-      approver-ref: 100b612f3552db6f029b35d31c4b50bc83cf3742 # same commit as above; selects the script the workflow runs
+      approver-ref: f00e29f8dac1ac64220e071509e8bd3d220c6e66 # same commit as above; selects the script the workflow runs
       required-checks: "review / verdict" # the CI review agent must approve first
