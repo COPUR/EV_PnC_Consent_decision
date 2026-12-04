@@ -17,9 +17,9 @@ concurrency:
 
 jobs:
   review:
-    uses: COPUR/EV_PNC_infra-modules/.github/workflows/ci-reviewer.yml@7acf4ce5d3d2d757ddd1db7c23496ea4de67648f # EV_PNC_infra-modules
+    uses: COPUR/EV_PNC_infra-modules/.github/workflows/ci-reviewer.yml@36e19a311ccfc7b4b09befa247e1b9a1ea86e251 # EV_PNC_infra-modules
     with:
-      reviewer-ref: 7acf4ce5d3d2d757ddd1db7c23496ea4de67648f # same commit as above; selects the reviewer script
+      reviewer-ref: 36e19a311ccfc7b4b09befa247e1b9a1ea86e251 # same commit as above; selects the reviewer script
       req-id-pattern: "RC-[0-9]+" # requirement ID in PR titles in EV_PnC_Consent_* repos
     secrets:
       gemini-api-key: ${{ secrets.GEMINI_API_KEY }}
