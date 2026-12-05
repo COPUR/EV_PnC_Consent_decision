@@ -7,6 +7,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.evpnc.consent.decision.audit.AsyncDecisionAuditSink;
 import com.evpnc.consent.decision.model.DecisionEvaluationRequest;
+import com.evpnc.consent.decision.model.DecisionOutcome;
+import com.evpnc.consent.decision.model.DecisionReasonCode;
 import com.evpnc.consent.decision.model.DecisionResponse;
 import com.evpnc.consent.decision.projection.ConsentReadModelStore;
 import java.io.IOException;
@@ -15,10 +17,12 @@ import java.lang.reflect.RecordComponent;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -93,17 +97,34 @@ class OpenApiContractDriftTest {
 
         Map<String, Object> reqSchema = (Map<String, Object>) schemas.get("DecisionEvaluateRequest");
         List<String> requiredReqFields = (List<String>) reqSchema.get("required");
-        Set<String> dtoReqFields = Arrays.stream(DecisionEvaluationRequest.class.getRecordComponents())
-                .map(RecordComponent::getName)
-                .collect(Collectors.toSet());
-        assertThat(dtoReqFields).containsAll(requiredReqFields);
+        Map<String, Class<?>> reqFieldTypes = recordComponentTypes(DecisionEvaluationRequest.class);
+        assertThat(reqFieldTypes.keySet()).containsAll(requiredReqFields);
+        assertThat(reqFieldTypes.get("driverRef")).isEqualTo(String.class);
+        assertThat(reqFieldTypes.get("hubId")).isEqualTo(String.class);
+        assertThat(reqFieldTypes.get("purposeCode")).isEqualTo(String.class);
+        assertThat(reqFieldTypes.get("requestedDataCategories")).isEqualTo(Set.class);
 
         Map<String, Object> respSchema = (Map<String, Object>) schemas.get("DecisionResponse");
         List<String> requiredRespFields = (List<String>) respSchema.get("required");
-        Set<String> dtoRespFields = Arrays.stream(DecisionResponse.class.getRecordComponents())
-                .map(RecordComponent::getName)
-                .collect(Collectors.toSet());
-        assertThat(dtoRespFields).containsAll(requiredRespFields);
+        Map<String, Object> respProperties = (Map<String, Object>) respSchema.get("properties");
+        Map<String, Class<?>> respFieldTypes = recordComponentTypes(DecisionResponse.class);
+        assertThat(respFieldTypes.keySet()).containsAll(requiredRespFields);
+        assertThat(respFieldTypes.keySet()).containsAll(respProperties.keySet());
+        assertThat(respFieldTypes.get("decisionId")).isEqualTo(UUID.class);
+        assertThat(respFieldTypes.get("grantId")).isEqualTo(UUID.class);
+        assertThat(respFieldTypes.get("safeguardId")).isEqualTo(UUID.class);
+        assertThat(respFieldTypes.get("ttlSeconds")).isEqualTo(int.class);
+        assertThat(respFieldTypes.get("failClosed")).isEqualTo(boolean.class);
+        assertThat(respFieldTypes.get("evaluatedAt")).isEqualTo(Instant.class);
+        assertThat(respFieldTypes.get("expiresAt")).isEqualTo(Instant.class);
+        assertThat(respFieldTypes.get("outcome")).isEqualTo(DecisionOutcome.class);
+        assertThat(respFieldTypes.get("reasonCode")).isEqualTo(DecisionReasonCode.class);
+        assertThat(respFieldTypes.get("requestedDataCategories")).isEqualTo(Set.class);
+    }
+
+    private static Map<String, Class<?>> recordComponentTypes(Class<? extends Record> recordType) {
+        return Arrays.stream(recordType.getRecordComponents())
+                .collect(Collectors.toMap(RecordComponent::getName, RecordComponent::getType));
     }
 
     @Test

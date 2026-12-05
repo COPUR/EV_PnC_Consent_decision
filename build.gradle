@@ -25,6 +25,7 @@ dependencies {
 	implementation 'org.springframework.boot:spring-boot-starter-webmvc'
 	testImplementation 'org.springframework.boot:spring-boot-starter-actuator-test'
 	testImplementation 'org.springframework.boot:spring-boot-starter-webmvc-test'
+	testImplementation 'org.yaml:snakeyaml:2.6'
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
@@ -43,22 +44,22 @@ tasks.named('test') {
 	finalizedBy tasks.named('jacocoTestReport')
 }
 
+tasks.withType(JacocoReportBase).configureEach {
+	classDirectories.setFrom(files(classDirectories.files.collect {
+		fileTree(dir: it, exclude: ['**/*DecisionApplication.class'])
+	}))
+}
+
 tasks.named('jacocoTestReport') {
 	dependsOn tasks.named('test')
 	reports {
 		xml.required = true
 		html.required = true
 	}
-	classDirectories.setFrom(files(classDirectories.files.collect {
-		fileTree(dir: it, exclude: ['**/*DecisionApplication.class'])
-	}))
 }
 
 tasks.named('jacocoTestCoverageVerification') {
 	dependsOn tasks.named('jacocoTestReport')
-	classDirectories.setFrom(files(classDirectories.files.collect {
-		fileTree(dir: it, exclude: ['**/*DecisionApplication.class'])
-	}))
 	violationRules {
 		rule {
 			limit {
