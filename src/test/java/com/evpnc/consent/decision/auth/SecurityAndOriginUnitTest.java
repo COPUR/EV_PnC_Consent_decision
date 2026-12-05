@@ -82,6 +82,8 @@ class SecurityAndOriginUnitTest {
         assertThat(PublicOriginResolver.isLoopbackOrigin("http://localhost:18100")).isTrue();
         assertThat(PublicOriginResolver.isLoopbackOrigin("https://prod.example.com")).isFalse();
         assertThat(PublicOriginResolver.isLoopbackOrigin("://bad")).isFalse();
+        assertThat(PublicOriginResolver.isLoopbackOrigin(null)).isFalse();
+        assertThat(PublicOriginResolver.isLoopbackOrigin("")).isFalse();
     }
 
     @Test
@@ -93,12 +95,30 @@ class SecurityAndOriginUnitTest {
                 "https://consent.example.com",
                 "evpnc-consent-decision",
                 "operator",
-                LocalOidcIssuerService.sha256Hex("secret"),
+                LocalOidcIssuerService.hashPasswordPbkdf2("secret"),
                 tempDir.toString(),
                 600L,
                 clock))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("forbidden");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new LocalOidcIssuerService(
+                "local-issuer",
+                "production",
+                "",
+                "evpnc-consent-decision",
+                "operator",
+                LocalOidcIssuerService.hashPasswordPbkdf2("secret"),
+                tempDir.toString(),
+                600L,
+                clock))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("forbidden");
+
+        String pbkdf2Hash = LocalOidcIssuerService.hashPasswordPbkdf2("secret");
+        assertThat(LocalOidcIssuerService.verifyPassword("secret", pbkdf2Hash)).isTrue();
+        assertThat(LocalOidcIssuerService.verifyPassword("wrong", pbkdf2Hash)).isFalse();
+        assertThat(LocalOidcIssuerService.verifyPassword("secret", "deadbeef")).isFalse();
+        assertThat(LocalOidcIssuerService.verifyPassword("secret", "pbkdf2:1000:00:00")).isFalse();
 
         LocalOidcIssuerService persistent = new LocalOidcIssuerService(
                 "local-issuer",
@@ -106,7 +126,7 @@ class SecurityAndOriginUnitTest {
                 "http://localhost:18100",
                 "evpnc-consent-decision",
                 "operator",
-                LocalOidcIssuerService.sha256Hex("secret"),
+                pbkdf2Hash,
                 tempDir.toString(),
                 600L,
                 clock);
@@ -118,7 +138,7 @@ class SecurityAndOriginUnitTest {
                 "http://localhost:18100",
                 "evpnc-consent-decision",
                 "operator",
-                LocalOidcIssuerService.sha256Hex("secret"),
+                pbkdf2Hash,
                 tempDir.toString(),
                 600L,
                 clock);
@@ -178,6 +198,23 @@ class SecurityAndOriginUnitTest {
             String missingScope = signToken(remoteKey, "https://issuer.local", "evpnc-consent-decision",
                     now.minusSeconds(10), now.plusSeconds(300), "consent:grants:write");
             assertThat(invokeFilter(filter, "/v1/decisions/evaluate", missingScope).getStatus()).isEqualTo(403);
+
+            SignedJWT missingTenantJwt = new SignedJWT(
+                    new JWSHeader.Builder(JWSAlgorithm.RS256)
+                            .keyID(remoteKey.getKeyID())
+                            .type(JOSEObjectType.JWT)
+                            .build(),
+                    new JWTClaimsSet.Builder()
+                            .issuer("https://issuer.local")
+                            .subject("operator")
+                            .audience("evpnc-consent-decision")
+                            .notBeforeTime(Date.from(now.minusSeconds(10)))
+                            .expirationTime(Date.from(now.plusSeconds(300)))
+                            .claim("scope", "consent:decisions:evaluate")
+                            .build());
+            missingTenantJwt.sign(new RSASSASigner(remoteKey));
+            assertThat(invokeFilter(filter, "/v1/decisions/evaluate", missingTenantJwt.serialize()).getStatus())
+                    .isEqualTo(403);
         } finally {
             jwksServer.stop(0);
         }

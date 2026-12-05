@@ -21,12 +21,14 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
 import java.text.ParseException;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Date;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -34,6 +36,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
@@ -50,6 +54,13 @@ public class LocalOidcIssuerService {
             "consent:grants:write",
             "consent:receipts:read",
             "consent:projections:write");
+
+    private static final String PBKDF2_ALGORITHM = "PBKDF2WithHmacSHA256";
+    private static final String PBKDF2_PREFIX = "pbkdf2";
+    private static final int PBKDF2_ITERATIONS = 120_000;
+    private static final int PBKDF2_MIN_ITERATIONS = 100_000;
+    private static final int PBKDF2_KEY_BITS = 256;
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
     private final String authMode;
     private final String audience;
@@ -104,11 +115,7 @@ public class LocalOidcIssuerService {
         if (username == null || password == null || !operatorUsername.equals(username.trim())) {
             return Optional.empty();
         }
-        String candidateHash = sha256Hex(password);
-        boolean matched = MessageDigest.isEqual(
-                candidateHash.getBytes(StandardCharsets.UTF_8),
-                operatorPasswordHash.getBytes(StandardCharsets.UTF_8));
-        if (!matched) {
+        if (!verifyPassword(password, operatorPasswordHash)) {
             return Optional.empty();
         }
         String normalizedTenant = (tenantId == null || tenantId.isBlank())
@@ -205,18 +212,49 @@ public class LocalOidcIssuerService {
         return rsaSigningKey.toPublicJWK();
     }
 
-    public static String sha256Hex(String raw) {
+    public static String hashPasswordPbkdf2(String rawPassword) {
+        Objects.requireNonNull(rawPassword, "rawPassword must not be null");
+        byte[] salt = new byte[16];
+        SECURE_RANDOM.nextBytes(salt);
+        byte[] derived = pbkdf2(rawPassword, salt, PBKDF2_ITERATIONS);
+        return PBKDF2_PREFIX + ":" + PBKDF2_ITERATIONS + ":"
+                + HexFormat.of().formatHex(salt) + ":" + HexFormat.of().formatHex(derived);
+    }
+
+    public static boolean verifyPassword(String rawPassword, String encodedHash) {
+        if (rawPassword == null || encodedHash == null || encodedHash.isBlank()) {
+            return false;
+        }
+        String[] parts = encodedHash.trim().split(":");
+        if (parts.length != 4 || !PBKDF2_PREFIX.equalsIgnoreCase(parts[0])) {
+            return false;
+        }
         try {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            byte[] digest = md.digest(raw.getBytes(StandardCharsets.UTF_8));
-            StringBuilder sb = new StringBuilder(digest.length * 2);
-            for (byte b : digest) {
-                sb.append(Character.forDigit((b >> 4) & 0xF, 16));
-                sb.append(Character.forDigit(b & 0xF, 16));
+            int iterations = Integer.parseInt(parts[1]);
+            if (iterations < PBKDF2_MIN_ITERATIONS || iterations > 2_000_000) {
+                return false;
             }
-            return sb.toString();
-        } catch (NoSuchAlgorithmException ex) {
-            throw new IllegalStateException("SHA-256 unavailable", ex);
+            byte[] salt = HexFormat.of().parseHex(parts[2]);
+            byte[] expected = HexFormat.of().parseHex(parts[3]);
+            if (salt.length < 16 || expected.length != PBKDF2_KEY_BITS / 8) {
+                return false;
+            }
+            byte[] actual = pbkdf2(rawPassword, salt, iterations);
+            return MessageDigest.isEqual(actual, expected);
+        } catch (IllegalArgumentException ex) {
+            return false;
+        }
+    }
+
+    private static byte[] pbkdf2(String rawPassword, byte[] salt, int iterations) {
+        PBEKeySpec spec = new PBEKeySpec(rawPassword.toCharArray(), salt, iterations, PBKDF2_KEY_BITS);
+        try {
+            SecretKeyFactory factory = SecretKeyFactory.getInstance(PBKDF2_ALGORITHM);
+            return factory.generateSecret(spec).getEncoded();
+        } catch (GeneralSecurityException ex) {
+            throw new IllegalStateException("PBKDF2WithHmacSHA256 unavailable", ex);
+        } finally {
+            spec.clearPassword();
         }
     }
 

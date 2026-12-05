@@ -6,6 +6,8 @@ import com.evpnc.consent.decision.model.SafeguardProjection;
 import com.evpnc.consent.decision.persistence.PostgresRedisConsentStore;
 import java.util.Locale;
 import java.util.Objects;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -23,12 +25,25 @@ public class ProjectionController {
 
     private final PostgresRedisConsentStore consentStore;
     private final LocalOidcIssuerService receiptSigner;
+    private final String defaultEmaid;
+    private final long defaultSpendCapMinor;
 
     public ProjectionController(
             PostgresRedisConsentStore consentStore,
             LocalOidcIssuerService receiptSigner) {
+        this(consentStore, receiptSigner, "UNBOUND", 0L);
+    }
+
+    @Autowired
+    public ProjectionController(
+            PostgresRedisConsentStore consentStore,
+            LocalOidcIssuerService receiptSigner,
+            @Value("${evpnc.projections.default-emaid:UNBOUND}") String defaultEmaid,
+            @Value("${evpnc.projections.default-spend-cap-minor:0}") long defaultSpendCapMinor) {
         this.consentStore = Objects.requireNonNull(consentStore, "consentStore must not be null");
         this.receiptSigner = Objects.requireNonNull(receiptSigner, "receiptSigner must not be null");
+        this.defaultEmaid = (defaultEmaid == null || defaultEmaid.isBlank()) ? "UNBOUND" : defaultEmaid.trim();
+        this.defaultSpendCapMinor = Math.max(0L, defaultSpendCapMinor);
     }
 
     @PostMapping("/grants")
@@ -49,7 +64,7 @@ public class ProjectionController {
                 projection.grantedAt() == null ? projection.updatedAt() : projection.grantedAt());
         PostgresRedisConsentStore.GrantRecord saved = consentStore.saveGrant(
                 new PostgresRedisConsentStore.GrantRecord(
-                        projection, mandateId, "TR*EMS*C0001*1", 150000L, receiptJws));
+                        projection, mandateId, defaultEmaid, defaultSpendCapMinor, receiptJws));
         return ResponseEntity.accepted().body(saved.projection());
     }
 

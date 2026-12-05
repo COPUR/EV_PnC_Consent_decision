@@ -7,7 +7,7 @@ import org.springframework.core.env.ConfigurableEnvironment;
 import org.springframework.core.env.MapPropertySource;
 
 /**
- * Injects deterministic test-only SHA-256 fixture credentials without committing hex hashes in properties files.
+ * Injects deterministic test-only PBKDF2 fixture credentials without committing hashes in properties files.
  */
 @Configuration
 public class TestAuthFixtureInitializer {
@@ -16,7 +16,7 @@ public class TestAuthFixtureInitializer {
     public static org.springframework.beans.factory.config.BeanFactoryPostProcessor testOperatorHashPostProcessor(
             ConfigurableEnvironment environment) {
         return beanFactory -> {
-            String hash = LocalOidcIssuerService.sha256Hex("local-dev-operator-pass");
+            String hash = LocalOidcIssuerService.hashPasswordPbkdf2("local-dev-operator-pass");
             environment.getPropertySources().addFirst(
                     new MapPropertySource("testAuthFixture",
                             java.util.Map.of("evpnc.auth.operator.password-hash", hash)));

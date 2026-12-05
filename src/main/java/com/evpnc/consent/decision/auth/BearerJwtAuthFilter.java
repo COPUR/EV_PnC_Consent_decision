@@ -39,6 +39,7 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ProblemDetail;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
+// Spring Boot 4.1.2 ships Jackson 3 under tools.jackson.databind (verified by ./gradlew check)
 import tools.jackson.databind.ObjectMapper;
 
 /**
@@ -167,9 +168,11 @@ public class BearerJwtAuthFilter extends OncePerRequestFilter {
 
         String headerTenant = request.getHeader(DecisionController.HEADER_TENANT_ID);
         Object claimTenantObj = claims.getClaim("tenant_id");
-        if (headerTenant != null && !headerTenant.isBlank() && claimTenantObj != null) {
-            String claimTenant = String.valueOf(claimTenantObj).trim().toLowerCase(Locale.ROOT);
-            if (!claimTenant.equals(headerTenant.trim().toLowerCase(Locale.ROOT))) {
+        if (headerTenant != null && !headerTenant.isBlank()) {
+            String claimTenant = claimTenantObj == null
+                    ? ""
+                    : String.valueOf(claimTenantObj).trim().toLowerCase(Locale.ROOT);
+            if (claimTenant.isBlank() || !claimTenant.equals(headerTenant.trim().toLowerCase(Locale.ROOT))) {
                 writeProblem(request, response, HttpStatus.FORBIDDEN, "TENANT_MISMATCH",
                         "Authenticated token tenant_id does not match X-Tenant-Id header", false);
                 return;

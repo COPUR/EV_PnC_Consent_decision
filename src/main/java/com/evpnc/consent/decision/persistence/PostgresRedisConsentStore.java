@@ -5,10 +5,12 @@ import com.evpnc.consent.decision.model.GrantStatus;
 import com.evpnc.consent.decision.model.SafeguardProjection;
 import com.evpnc.consent.decision.model.SafeguardStatus;
 import com.evpnc.consent.decision.projection.ConsentReadModelStore;
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import java.net.URI;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -16,12 +18,14 @@ import java.sql.Statement;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -43,10 +47,20 @@ public class PostgresRedisConsentStore {
         Connection get() throws SQLException;
     }
 
+    private static final String DEBIT_SPEND_CAP_LUA =
+            "local cap = tonumber(redis.call('GET', KEYS[1])); "
+                    + "if not cap then return 1 end; "
+                    + "local amt = tonumber(ARGV[1]); "
+                    + "local cur = tonumber(redis.call('GET', KEYS[2]) or '0'); "
+                    + "if cur + amt > cap then return 0 end; "
+                    + "redis.call('INCRBY', KEYS[2], amt); "
+                    + "return 1;";
+
     private final ConsentReadModelStore readModelStore;
     private final String databaseUrl;
     private final boolean databaseRequired;
     private final ConnectionSupplier connectionSupplier;
+    private final HikariDataSource managedDataSource;
     private final JedisPool jedisPool;
 
     private final Map<UUID, GrantRecord> grantRecords = new ConcurrentHashMap<>();
@@ -61,15 +75,27 @@ public class PostgresRedisConsentStore {
             @Value("${evpnc.storage.database-password:}") String databasePassword,
             @Value("${evpnc.storage.database-required:false}") boolean databaseRequired,
             @Value("${evpnc.storage.redis-url:}") String redisUrl) {
-        this(
-                readModelStore,
-                databaseUrl,
-                databaseRequired,
-                () -> DriverManager.getConnection(
-                        databaseUrl == null ? "" : databaseUrl.trim(),
-                        databaseUser == null ? "" : databaseUser.trim(),
-                        databasePassword == null ? "" : databasePassword),
-                createJedisPool(redisUrl == null ? "" : redisUrl.trim()));
+        this.readModelStore = Objects.requireNonNull(readModelStore, "readModelStore must not be null");
+        this.databaseUrl = databaseUrl == null ? "" : databaseUrl.trim();
+        this.databaseRequired = databaseRequired;
+        if (this.databaseUrl.isBlank()) {
+            this.managedDataSource = null;
+            this.connectionSupplier = () -> {
+                throw new SQLException("DATABASE_URL is not configured");
+            };
+        } else {
+            HikariConfig config = new HikariConfig();
+            config.setJdbcUrl(this.databaseUrl);
+            config.setUsername(databaseUser == null ? "" : databaseUser.trim());
+            config.setPassword(databasePassword == null ? "" : databasePassword);
+            config.setMaximumPoolSize(8);
+            config.setMinimumIdle(1);
+            config.setConnectionTimeout(5000L);
+            config.setPoolName("con-decision-hikari");
+            this.managedDataSource = new HikariDataSource(config);
+            this.connectionSupplier = this.managedDataSource::getConnection;
+        }
+        this.jedisPool = createJedisPool(redisUrl == null ? "" : redisUrl.trim());
     }
 
     PostgresRedisConsentStore(
@@ -81,8 +107,19 @@ public class PostgresRedisConsentStore {
         this.readModelStore = Objects.requireNonNull(readModelStore, "readModelStore must not be null");
         this.databaseUrl = databaseUrl == null ? "" : databaseUrl.trim();
         this.databaseRequired = databaseRequired;
+        this.managedDataSource = null;
         this.connectionSupplier = Objects.requireNonNull(connectionSupplier, "connectionSupplier must not be null");
         this.jedisPool = jedisPool;
+    }
+
+    @PreDestroy
+    public void close() {
+        if (managedDataSource != null) {
+            managedDataSource.close();
+        }
+        if (jedisPool != null) {
+            jedisPool.close();
+        }
     }
 
     @PostConstruct
@@ -241,27 +278,31 @@ public class PostgresRedisConsentStore {
     }
 
     public boolean tryDebitSpendCap(String tenantId, String driverRef, long amountMinor) {
+        if (amountMinor < 0) {
+            return false;
+        }
         String keyCap = "evpnc:cap:" + tenantId + ":" + driverRef;
         String keySpent = "evpnc:spent:" + tenantId + ":" + driverRef;
         if (jedisPool != null) {
             try (Jedis jedis = jedisPool.getResource()) {
-                String capStr = jedis.get(keyCap);
-                long cap = capStr == null ? Long.MAX_VALUE : Long.parseLong(capStr);
-                long updated = jedis.incrBy(keySpent, amountMinor);
-                if (updated > cap) {
-                    jedis.incrBy(keySpent, -amountMinor);
-                    return false;
-                }
-                return true;
+                Object result = jedis.eval(
+                        DEBIT_SPEND_CAP_LUA,
+                        List.of(keyCap, keySpent),
+                        List.of(Long.toString(amountMinor)));
+                return Long.valueOf(1L).equals(result);
             }
         }
         long cap = spendCapCache.getOrDefault(keyCap, Long.MAX_VALUE);
-        long current = spentCache.getOrDefault(keySpent, 0L);
-        if (current + amountMinor > cap) {
-            return false;
-        }
-        spentCache.put(keySpent, current + amountMinor);
-        return true;
+        AtomicBoolean allowed = new AtomicBoolean(false);
+        spentCache.compute(keySpent, (ignored, existing) -> {
+            long current = existing == null ? 0L : existing;
+            if (current + amountMinor > cap) {
+                return current;
+            }
+            allowed.set(true);
+            return current + amountMinor;
+        });
+        return allowed.get();
     }
 
     public void saveSession(

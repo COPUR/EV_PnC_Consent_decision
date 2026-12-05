@@ -17,7 +17,7 @@ else
   OP_PASS="$(node -e 'const fs=require("fs");console.log(JSON.parse(fs.readFileSync(process.argv[1],"utf8")).password);' "$CRED_FILE")"
 fi
 
-OP_HASH="$(printf '%s' "$OP_PASS" | shasum -a 256 | awk '{print $1}')"
+OP_HASH="$(node -e 'const c=require("crypto"),s=c.randomBytes(16).toString("hex"),h=c.pbkdf2Sync(process.argv[1],Buffer.from(s,"hex"),120000,32,"sha256").toString("hex");console.log(`pbkdf2:120000:${s}:${h}`);' "$OP_PASS")"
 if [ -f "$ENV_FILE" ] && grep -q '^POSTGRES_PASSWORD=.\+' "$ENV_FILE"; then
   PG_PASS="$(grep '^POSTGRES_PASSWORD=' "$ENV_FILE" | head -n 1 | cut -d= -f2-)"
 else

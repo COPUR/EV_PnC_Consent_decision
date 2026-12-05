@@ -47,7 +47,7 @@ public class PublicOriginResolver {
 
     public static boolean isLoopbackOrigin(String rawUrl) {
         if (rawUrl == null || rawUrl.isBlank()) {
-            return true;
+            return false;
         }
         try {
             URI uri = URI.create(rawUrl.trim());
