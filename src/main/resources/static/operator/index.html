@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EV PnC Consent Operator</title>
+  <style>
+    :root { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; }
+    body { max-width: 880px; margin: 2rem auto; padding: 0 1rem; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 1.25rem; margin-bottom: 1rem; }
+    label { display: block; margin-top: 0.65rem; font-size: 0.9rem; color: #cbd5e1; }
+    input { width: 100%; box-sizing: border-box; margin-top: 0.25rem; padding: 0.55rem; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; }
+    button { margin-top: 1rem; padding: 0.6rem 1.1rem; border-radius: 6px; border: 0; background: #0284c7; color: #fff; font-weight: 600; cursor: pointer; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .badges { display: flex; gap: 0.6rem; flex-wrap: wrap; margin-top: 0.75rem; }
+    .badge { padding: 0.3rem 0.65rem; border-radius: 999px; background: #064e3b; color: #6ee7b7; font-size: 0.85rem; font-weight: 600; }
+    pre { background: #020617; border: 1px solid #334155; padding: 0.85rem; border-radius: 8px; overflow-x: auto; font-size: 0.82rem; }
+  </style>
+</head>
+<body>
+  <h1>EV PnC Consent Operator Console</h1>
+  <p>OIDC Issuer: <span id="issuerStatus">checking...</span></p>
+
+  <section class="card">
+    <h2>1. Operator Sign-In (OAuth2 / OIDC Bearer JWT)</h2>
+    <label for="username">Username</label>
+    <input id="username" name="username" type="text" autocomplete="username" />
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" />
+    <label for="tenantId">Tenant ID</label>
+    <input id="tenantId" name="tenantId" type="text" value="tr-evpnc-emsp-01" />
+    <button id="signInBtn" type="button">Sign in</button>
+    <p id="authState">Not authenticated</p>
+  </section>
+
+  <section class="card">
+    <h2>2. P0 Consented Session, PDP Evaluate &amp; Receipt</h2>
+    <button id="runP0Btn" type="button" disabled>Run P0 Consented Session</button>
+    <div id="p0Badges" class="badges" style="display:none;">
+      <span class="badge" data-testid="p0-journey-status" id="sessionBadge"></span>
+      <span class="badge" data-testid="p0-receipt-badge" id="receiptBadge"></span>
+      <span class="badge" data-testid="p0-evaluate-status" id="evalBadge"></span>
+      <span class="badge" data-testid="p0-alias-status" id="aliasBadge"></span>
+    </div>
+    <pre id="p0Output"></pre>
+  </section>
+
+  <script>
+    let bearerToken = null;
+    let activeTenant = "tr-evpnc-emsp-01";
+
+    async function loadOidc() {
+      try {
+        const res = await fetch("/.well-known/openid-configuration");
+        if (res.ok) {
+          const data = await res.json();
+          document.getElementById("issuerStatus").textContent = data.issuer;
+        } else {
+          document.getElementById("issuerStatus").textContent = "unavailable (" + res.status + ")";
+        }
+      } catch (err) {
+        document.getElementById("issuerStatus").textContent = "error";
+      }
+    }
+
+    document.getElementById("signInBtn").addEventListener("click", async () => {
+      const username = document.getElementById("username").value.trim();
+      const password = document.getElementById("password").value;
+      activeTenant = document.getElementById("tenantId").value.trim();
+      const res = await fetch("/oauth/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password, tenant_id: activeTenant })
+      });
+      if (!res.ok) {
+        bearerToken = null;
+        document.getElementById("authState").textContent = "Sign-in failed (" + res.status + ")";
+        document.getElementById("runP0Btn").disabled = true;
+        return;
+      }
+      const data = await res.json();
+      bearerToken = data.access_token;
+      document.getElementById("authState").textContent = "Authenticated — Bearer JWT active (" + data.scope + ")";
+      document.getElementById("runP0Btn").disabled = false;
+    });
+
+    async function authedJson(url, method, payload) {
+      const res = await fetch(url, {
+        method,
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer " + bearerToken,
+          "X-Tenant-Id": activeTenant
+        },
+        body: payload ? JSON.stringify(payload) : undefined
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(url + " -> " + res.status + " " + JSON.stringify(json));
+      }
+      return json;
+    }
+
+    document.getElementById("runP0Btn").addEventListener("click", async () => {
+      const output = document.getElementById("p0Output");
+      try {
+        const safeguardId = crypto.randomUUID();
+        const now = new Date();
+        const exp = new Date(now.getTime() + 3600_000);
+        await authedJson("/v1/projections/safeguards", "POST", {
+          safeguardId,
+          tenantId: activeTenant,
+          version: 1,
+          hubId: "hubject",
+          destinationCountry: "DE",
+          mechanism: "KVKK_STANDARD_CONTRACT",
+          status: "ACTIVE",
+          boardNotificationRef: "KVKK-SCC-2026-0042",
+          effectiveFrom: now.toISOString(),
+          expiresAt: exp.toISOString(),
+          updatedAt: now.toISOString()
+        });
+
+        const driverRef = "drv_p0_operator_" + Date.now();
+        const grant = await authedJson("/v1/grants", "POST", {
+          driverRef,
+          hubId: "hubject",
+          purposeCode: "CHARGING_AUTHORISATION",
+          dataCategories: ["EMAID_CONTRACT_REF", "TOKEN_UID"],
+          safeguardId,
+          emaid: "TR*EMS*C0001*1",
+          spendCapMinor: 150000
+        });
+
+        const receipt = await authedJson("/v1/grants/" + grant.grantId + "/receipt", "GET");
+        const evalCanonical = await authedJson("/v1/decisions/evaluate", "POST", {
+          driverRef,
+          hubId: "hubject",
+          purposeCode: "CHARGING_AUTHORISATION",
+          requestedDataCategories: ["EMAID_CONTRACT_REF"],
+          correlationId: "corr-ui-eval-" + Date.now()
+        });
+        const evalAlias = await authedJson("/v1/decisions:evaluate", "POST", {
+          driverRef,
+          hubId: "hubject",
+          purposeCode: "CHARGING_AUTHORISATION",
+          requestedDataCategories: ["EMAID_CONTRACT_REF"],
+          correlationId: "corr-ui-alias-" + Date.now()
+        });
+        const session = await authedJson("/v1/sessions/authorize", "POST", {
+          driverRef,
+          hubId: "hubject",
+          emaid: "TR*EMS*C0001*1",
+          purposeCode: "CHARGING_AUTHORISATION",
+          requestedDataCategories: ["EMAID_CONTRACT_REF"],
+          amountMinor: 39000,
+          currency: "TRY"
+        });
+
+        document.getElementById("sessionBadge").textContent = "SESSION: " + session.sessionState;
+        document.getElementById("receiptBadge").textContent = "RECEIPT: " + receipt.alg + " (" + (receipt.signatureValid ? "VERIFIED" : "INVALID") + ")";
+        document.getElementById("evalBadge").textContent = "/evaluate: " + evalCanonical.outcome;
+        document.getElementById("aliasBadge").textContent = ":evaluate: " + evalAlias.outcome;
+        document.getElementById("p0Badges").style.display = "flex";
+        output.textContent = JSON.stringify({ grantId: grant.grantId, receiptAlg: receipt.alg, evalCanonical: evalCanonical.outcome, evalAlias: evalAlias.outcome, session }, null, 2);
+      } catch (err) {
+        output.textContent = "ERROR: " + err.message;
+      }
+    });
+
+    loadOidc();
+  </script>
+</body>
+</html>

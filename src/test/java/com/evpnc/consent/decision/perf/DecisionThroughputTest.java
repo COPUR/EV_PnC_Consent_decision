@@ -5,6 +5,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.evpnc.consent.decision.audit.AsyncDecisionAuditSink;
+import com.evpnc.consent.decision.auth.LocalOidcIssuerService;
 import com.evpnc.consent.decision.model.GrantProjection;
 import com.evpnc.consent.decision.model.GrantStatus;
 import com.evpnc.consent.decision.model.SafeguardProjection;
@@ -42,10 +43,19 @@ class DecisionThroughputTest {
     @Autowired
     private AsyncDecisionAuditSink auditSink;
 
+    @Autowired
+    private LocalOidcIssuerService localIssuerService;
+
+    private String bearerToken;
+
     @BeforeEach
     void seedReadModel() {
         readModelStore.clear();
         auditSink.clear();
+        bearerToken = localIssuerService.authenticateAndIssue(
+                "operator", "local-dev-operator-pass", "tr-evpnc-emsp-01", "http://localhost")
+                .orElseThrow()
+                .accessToken();
         Instant now = Instant.now();
         UUID safeguardId = UUID.randomUUID();
         readModelStore.upsertSafeguard(new SafeguardProjection(
@@ -90,6 +100,7 @@ class DecisionThroughputTest {
 
         for (int i = 0; i < WARMUP_EVALS; i++) {
             mockMvc.perform(post("/v1/decisions:evaluate")
+                            .header("Authorization", "Bearer " + bearerToken)
                             .header("X-Tenant-Id", "tr-evpnc-emsp-01")
                             .contentType(MediaType.APPLICATION_JSON)
                             .content(body))
@@ -100,6 +111,7 @@ class DecisionThroughputTest {
         for (int i = 0; i < MEASURED_EVALS; i++) {
             long start = System.nanoTime();
             mockMvc.perform(post("/v1/decisions:evaluate")
+                            .header("Authorization", "Bearer " + bearerToken)
                             .header("X-Tenant-Id", "tr-evpnc-emsp-01")
                             .contentType(MediaType.APPLICATION_JSON)
                             .content(body))

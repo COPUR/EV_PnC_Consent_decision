@@ -1,0 +1,65 @@
+name: con-dev
+services:
+  postgres:
+    image: postgres:17.11-alpine@sha256:e5d2edd28b1f8d40a0a6c0c9cdc545b19b56a0d5d88f94bc11a97d970d4700d0
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - con-postgres-data:/var/lib/postgresql/data
+    cpus: "0.5"
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 15s
+    restart: unless-stopped
+
+  redis:
+    image: redis:8.6.9-alpine@sha256:3e3576123ca0856a7060fae01421178e45f9965ebff00b012a934b2f34995e00
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - con-redis-data:/data
+    cpus: "0.25"
+    mem_limit: 128m
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  decision:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: con-dev-decision:local
+    env_file:
+      - .env
+    environment:
+      JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=70.0"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${HOST_PORT:-18100}:${SERVER_PORT:-8080}"
+    volumes:
+      - con-issuer-keys:/var/lib/evpnc/keys
+    cpus: "1.0"
+    mem_limit: 640m
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:${SERVER_PORT:-8080}/actuator/health/readiness | grep -q '\"UP\"'"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+    restart: unless-stopped
+
+volumes:
+  con-postgres-data:
+  con-redis-data:
+  con-issuer-keys:

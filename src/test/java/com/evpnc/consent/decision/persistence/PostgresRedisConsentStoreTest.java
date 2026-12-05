@@ -1,0 +1,196 @@
+package com.evpnc.consent.decision.persistence;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import com.evpnc.consent.decision.cache.BoundedDecisionCache;
+import com.evpnc.consent.decision.model.GrantProjection;
+import com.evpnc.consent.decision.model.GrantStatus;
+import com.evpnc.consent.decision.model.SafeguardProjection;
+import com.evpnc.consent.decision.model.SafeguardStatus;
+import com.evpnc.consent.decision.projection.ConsentReadModelStore;
+import java.lang.reflect.Proxy;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.sql.Timestamp;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.Test;
+
+/**
+ * Unit tests for {@link PostgresRedisConsentStore} covering JDBC migration, persistence,
+ * hydration, spend-cap accounting, and SQL error propagation.
+ */
+class PostgresRedisConsentStoreTest {
+
+    @Test
+    void migratesPersistsAndHydratesSafeguardsGrantsAndSessions() {
+        ConsentReadModelStore readModel = new ConsentReadModelStore(
+                new BoundedDecisionCache(100, Clock.systemUTC()));
+        List<String> executedSql = new ArrayList<>();
+        UUID safeguardId = UUID.randomUUID();
+        UUID grantId = UUID.randomUUID();
+        Instant now = Instant.parse("2026-12-05T19:00:00Z");
+
+        Connection conn = stubConnection(executedSql, safeguardId, grantId, now);
+        PostgresRedisConsentStore store = new PostgresRedisConsentStore(
+                readModel, "jdbc:postgresql://db-host:5432/test", true, () -> conn, null);
+
+        store.initializeAndHydrate();
+        assertThat(executedSql).hasSize(5);
+        assertThat(store.findGrant(grantId)).isPresent();
+        assertThat(store.findActiveGrant("tr-evpnc-emsp-01", "drv-hydrated", "hubject", "CHARGING_AUTHORISATION"))
+                .isPresent();
+
+        SafeguardProjection safeguard = new SafeguardProjection(
+                safeguardId, "tr-evpnc-emsp-01", 1L, "hubject", "DE",
+                "KVKK_STANDARD_CONTRACT", SafeguardStatus.ACTIVE, "REF-1",
+                now.minusSeconds(60), now.plusSeconds(3600), now);
+        store.saveSafeguard(safeguard);
+
+        GrantProjection grant = new GrantProjection(
+                grantId, "tr-evpnc-emsp-01", 2L, "drv-hydrated", "hubject",
+                Set.of("CHARGING_AUTHORISATION"), Set.of("EMAID_CONTRACT_REF"),
+                GrantStatus.ACTIVE, safeguardId, now, now.plusSeconds(3600), null, now);
+        store.saveGrant(new PostgresRedisConsentStore.GrantRecord(
+                grant, "mnd-1", "TR*EMS*C0001*1", 1000L, "jws-signed"));
+
+        assertThat(store.tryDebitSpendCap("tr-evpnc-emsp-01", "drv-hydrated", 600L)).isTrue();
+        assertThat(store.tryDebitSpendCap("tr-evpnc-emsp-01", "drv-hydrated", 500L)).isFalse();
+
+        store.saveSession(UUID.randomUUID(), "tr-evpnc-emsp-01", grantId, UUID.randomUUID(),
+                "drv-hydrated", "TR*EMS*C0001*1", 600L, "TRY", "CAPTURED", now);
+        store.clearLocal();
+        assertThat(store.findGrant(grantId)).isEmpty();
+    }
+
+    @Test
+    void wrapsSqlExceptionsDuringMigrationPersistenceAndHydration() {
+        ConsentReadModelStore readModel = new ConsentReadModelStore(
+                new BoundedDecisionCache(100, Clock.systemUTC()));
+        PostgresRedisConsentStore failing = new PostgresRedisConsentStore(
+                readModel, "jdbc:postgresql://db-host:5432/test", true,
+                () -> {
+                    throw new SQLException("connection refused");
+                }, null);
+
+        assertThatThrownBy(failing::migrateSchema).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(failing::initializeAndHydrate).isInstanceOf(IllegalStateException.class);
+        Instant now = Instant.now();
+        assertThatThrownBy(() -> failing.saveSafeguard(new SafeguardProjection(
+                UUID.randomUUID(), "tr-evpnc-emsp-01", 1L, "hubject", "DE",
+                "KVKK_STANDARD_CONTRACT", SafeguardStatus.ACTIVE, "REF-1", now, now, now)))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> failing.saveGrant(new PostgresRedisConsentStore.GrantRecord(
+                new GrantProjection(UUID.randomUUID(), "tr-evpnc-emsp-01", 1L, "d1", "hubject",
+                        Set.of("P"), Set.of("C"), GrantStatus.ACTIVE, null, now, now, null, now),
+                "mnd-1", "TR*1", 100L, "jws")))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> failing.saveSession(
+                UUID.randomUUID(), "tr-evpnc-emsp-01", UUID.randomUUID(), UUID.randomUUID(),
+                "d1", "TR*1", 100L, "TRY", "CAPTURED", now))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    private static Connection stubConnection(
+            List<String> executedSql,
+            UUID safeguardId,
+            UUID grantId,
+            Instant now) {
+        PreparedStatement ps = (PreparedStatement) Proxy.newProxyInstance(
+                PostgresRedisConsentStoreTest.class.getClassLoader(),
+                new Class<?>[] {PreparedStatement.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "executeUpdate" -> 1;
+                    case "close" -> null;
+                    default -> defaultReturn(method.getReturnType());
+                });
+
+        AtomicInteger queryIdx = new AtomicInteger(0);
+        Statement st = (Statement) Proxy.newProxyInstance(
+                PostgresRedisConsentStoreTest.class.getClassLoader(),
+                new Class<?>[] {Statement.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "execute" -> {
+                        executedSql.add(String.valueOf(args[0]));
+                        yield true;
+                    }
+                    case "executeQuery" -> {
+                        executedSql.add(String.valueOf(args[0]));
+                        int idx = queryIdx.getAndIncrement();
+                        yield stubResultSet(idx == 0, safeguardId, grantId, now);
+                    }
+                    case "close" -> null;
+                    default -> defaultReturn(method.getReturnType());
+                });
+
+        return (Connection) Proxy.newProxyInstance(
+                PostgresRedisConsentStoreTest.class.getClassLoader(),
+                new Class<?>[] {Connection.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "createStatement" -> st;
+                    case "prepareStatement" -> {
+                        executedSql.add(String.valueOf(args[0]));
+                        yield ps;
+                    }
+                    case "close" -> null;
+                    default -> defaultReturn(method.getReturnType());
+                });
+    }
+
+    private static ResultSet stubResultSet(boolean safeguardsQuery, UUID safeguardId, UUID grantId, Instant now) {
+        AtomicInteger rows = new AtomicInteger(0);
+        return (ResultSet) Proxy.newProxyInstance(
+                PostgresRedisConsentStoreTest.class.getClassLoader(),
+                new Class<?>[] {ResultSet.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "next" -> rows.getAndIncrement() == 0;
+                    case "getObject" -> {
+                        String col = String.valueOf(args[0]);
+                        yield "safeguard_id".equals(col) ? safeguardId : grantId;
+                    }
+                    case "getString" -> {
+                        String col = String.valueOf(args[0]);
+                        yield switch (col) {
+                            case "tenant_id" -> "tr-evpnc-emsp-01";
+                            case "hub_id" -> "hubject";
+                            case "destination_country" -> "DE";
+                            case "mechanism" -> "KVKK_STANDARD_CONTRACT";
+                            case "status" -> "ACTIVE";
+                            case "board_notification_ref" -> "KVKK-SCC-2026";
+                            case "driver_ref" -> "drv-hydrated";
+                            case "purposes" -> "CHARGING_AUTHORISATION";
+                            case "data_categories" -> "EMAID_CONTRACT_REF";
+                            case "mandate_id" -> "mnd-hyd";
+                            case "emaid" -> "TR*EMS*C0001*1";
+                            case "receipt_jws" -> "jws-hyd";
+                            default -> safeguardsQuery ? "ACTIVE" : "ACTIVE";
+                        };
+                    }
+                    case "getLong" -> "spend_cap_minor".equals(String.valueOf(args[0])) ? 1000L : 1L;
+                    case "getTimestamp" -> "revoked_at".equals(String.valueOf(args[0]))
+                            ? null
+                            : Timestamp.from(now);
+                    case "close" -> null;
+                    default -> defaultReturn(method.getReturnType());
+                });
+    }
+
+    private static Object defaultReturn(Class<?> returnType) {
+        if (returnType == boolean.class) {
+            return false;
+        }
+        if (returnType == int.class || returnType == long.class) {
+            return 0;
+        }
+        return null;
+    }
+}

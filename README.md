@@ -6,27 +6,27 @@ Part of the **EV Owners Roaming Consent** project: a central, neutral consent re
 
 ## Architecture & Capabilities
 
-- **CQRS Read Model (`com.evpnc.consent.decision.projection`)**: `ConsentReadModelStore` stores monotonic-versioned `GrantProjection` and `SafeguardProjection` records ingested via `POST /v1/projections/grants` and `POST /v1/projections/safeguards`.
-- **Bounded TTL/LRU Cache (`com.evpnc.consent.decision.cache`)**: `BoundedDecisionCache` caches `ALLOW` decisions up to `min(ttl, grantExpiry, safeguardExpiry, 900s)` and immediately evicts entries on any grant revocation or safeguard suspension/revocation. `DENY` decisions are never cached (`Cache-Control: no-store`).
-- **Fail-Closed Evaluation (`com.evpnc.consent.decision.service`)**: `ConsentDecisionService` verifies active non-expired grant, requested data-category subset (`RC-GATE-003`), and active KVKK Art. 9 cross-border safeguard (`RC-SFG-001`), failing closed to `DENY` on missing, expired, revoked, or errored state.
-- **Async CloudEvents Audit Sink (`com.evpnc.consent.decision.audit`)**: Virtual-thread `AsyncDecisionAuditSink` emits `ev.consent.decision-logged.v1` events with `ADR-0010` CloudEvents headers without blocking the evaluation hot path.
-- **REST, Observability & Sunset Filter (`com.evpnc.consent.decision.api`, `com.evpnc.consent.decision.web`)**:
-  - `POST /v1/decisions/evaluate` (canonical OpenAPI 3.1 path; `POST /v1/decisions:evaluate` retained as backward-compatible alias; requires `X-Tenant-Id`)
-  - `POST /v1/projections/grants` (requires `X-Tenant-Id`)
-  - `POST /v1/projections/safeguards` (requires `X-Tenant-Id`)
+- **CQRS Read Model & PostgreSQL/Redis Backing Store (`com.evpnc.consent.decision.projection`, `persistence`)**: `ConsentReadModelStore` backed by `PostgresRedisConsentStore` persists safeguards, grants, ES256 signed ISO/IEC TS 27560 receipts, charging sessions, and Redis daily spend caps when `DATABASE_URL` / `REDIS_URL` are configured.
+- **OAuth2 / OIDC Bearer JWT & Local Issuer (`com.evpnc.consent.decision.auth`)**: Protects `/v1/**` with RS256 Bearer JWT validation (signature via JWKS, `iss`, `aud`, `exp`, `nbf`, `alg:none` rejection, scope checks, and `tenant_id` binding). When `AUTH_MODE=local-issuer` (forbidden in `production` non-loopback origins), exposes `/.well-known/openid-configuration`, `/jwks.json`, and `/oauth/token`.
+- **Operator Console (`com.evpnc.consent.decision.web`)**: `GET /` redirects same-origin to `/operator/`, providing an operator sign-in and P0 consented charging session + receipt runner.
+- **Bounded TTL/LRU Cache & Fail-Closed Evaluation (`cache`, `service`)**: `BoundedDecisionCache` caches `ALLOW` decisions up to `min(ttl, grantExpiry, safeguardExpiry, 900s)` and evicts immediately on revocation; `DENY` is never cached (`Cache-Control: no-store`).
+- **REST Endpoints (`api`)**:
+  - `POST /v1/decisions/evaluate` (canonical OpenAPI 3.1 path + `POST /v1/decisions:evaluate` alias)
+  - `POST /v1/grants`, `GET /v1/grants/{grantId}/receipt`, `POST /v1/sessions/authorize`
+  - `POST /v1/projections/grants`, `POST /v1/projections/safeguards`
   - `/actuator/health`, `/actuator/health/liveness`, `/actuator/health/readiness`
-  - `@RestControllerAdvice` `DecisionExceptionHandler` returning RFC 9457 `ProblemDetail` (`application/problem+json`).
-  - `ApiObservabilityAndSunsetFilter`: propagates `X-Request-ID` and W3C `traceparent` headers on every PDP response and emits RFC 8594 `Deprecation: true`, `Sunset: Wed, 30 Jun 2027 23:59:59 GMT`, and `Link: </v1/decisions/evaluate>; rel="sunset"` headers on legacy `/api/v1/*` alias paths.
 
 ## Tech Stack
 
-- Java 26 (`JavaLanguageVersion.of(26)`), Spring Boot `4.1.2`, Gradle `9.8.2`, Checkstyle (`maxWarnings = 0`), zero Kotlin (`ADR-0012 rev 0.4`).
+- Java 26 (`JavaLanguageVersion.of(26)`), Spring Boot `4.1.2`, Gradle `9.8.2`, Nimbus JOSE+JWT `10.11`, PostgreSQL `17.11`, Redis `8.6.9`, Checkstyle (`maxWarnings = 0`), JaCoCo (`>= 85%`), zero Kotlin (`ADR-0012 rev 0.4`).
 
-## Run and Test
+## Local Twelve-Factor Stack & Tests
 
 ```bash
-./gradlew bootRun
 ./gradlew clean check --no-daemon
+./deploy/start.sh   # runs mac_guard.sh, generates .env from .env.example, starts con-dev
+./deploy/smoke.sh   # runs Playwright browser + API P0 journey and restart disposability check
+./deploy/stop.sh    # stops con-dev keeping volumes
 ```
 
 ## Ownership

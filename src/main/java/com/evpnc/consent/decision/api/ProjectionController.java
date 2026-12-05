@@ -1,8 +1,9 @@
 package com.evpnc.consent.decision.api;
 
+import com.evpnc.consent.decision.auth.LocalOidcIssuerService;
 import com.evpnc.consent.decision.model.GrantProjection;
 import com.evpnc.consent.decision.model.SafeguardProjection;
-import com.evpnc.consent.decision.projection.ConsentReadModelStore;
+import com.evpnc.consent.decision.persistence.PostgresRedisConsentStore;
 import java.util.Locale;
 import java.util.Objects;
 import org.springframework.http.HttpStatus;
@@ -14,16 +15,20 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * CQRS projection ingestion endpoints updating the PDP read model and immediately invalidating caches.
+ * CQRS projection ingestion endpoints updating the PDP read model and backing store.
  */
 @RestController
 @RequestMapping("/v1/projections")
 public class ProjectionController {
 
-    private final ConsentReadModelStore readModelStore;
+    private final PostgresRedisConsentStore consentStore;
+    private final LocalOidcIssuerService receiptSigner;
 
-    public ProjectionController(ConsentReadModelStore readModelStore) {
-        this.readModelStore = Objects.requireNonNull(readModelStore, "readModelStore must not be null");
+    public ProjectionController(
+            PostgresRedisConsentStore consentStore,
+            LocalOidcIssuerService receiptSigner) {
+        this.consentStore = Objects.requireNonNull(consentStore, "consentStore must not be null");
+        this.receiptSigner = Objects.requireNonNull(receiptSigner, "receiptSigner must not be null");
     }
 
     @PostMapping("/grants")
@@ -31,8 +36,21 @@ public class ProjectionController {
             @RequestHeader(DecisionController.HEADER_TENANT_ID) String tenantId,
             @RequestBody GrantProjection projection) {
         assertTenantMatches(tenantId, projection.tenantId());
-        GrantProjection stored = readModelStore.upsertGrant(projection);
-        return ResponseEntity.accepted().body(stored);
+        String mandateId = "mnd-" + projection.grantId().toString().substring(0, 8);
+        String purpose = projection.purposes().iterator().next();
+        String receiptJws = receiptSigner.signEs256Receipt(
+                projection.grantId(),
+                mandateId,
+                projection.tenantId(),
+                projection.driverRef(),
+                projection.hubId(),
+                purpose,
+                projection.dataCategories(),
+                projection.grantedAt() == null ? projection.updatedAt() : projection.grantedAt());
+        PostgresRedisConsentStore.GrantRecord saved = consentStore.saveGrant(
+                new PostgresRedisConsentStore.GrantRecord(
+                        projection, mandateId, "TR*EMS*C0001*1", 150000L, receiptJws));
+        return ResponseEntity.accepted().body(saved.projection());
     }
 
     @PostMapping("/safeguards")
@@ -40,7 +58,7 @@ public class ProjectionController {
             @RequestHeader(DecisionController.HEADER_TENANT_ID) String tenantId,
             @RequestBody SafeguardProjection projection) {
         assertTenantMatches(tenantId, projection.tenantId());
-        SafeguardProjection stored = readModelStore.upsertSafeguard(projection);
+        SafeguardProjection stored = consentStore.saveSafeguard(projection);
         return ResponseEntity.accepted().body(stored);
     }
 
