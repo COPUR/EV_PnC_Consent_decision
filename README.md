@@ -11,12 +11,12 @@ Part of the **EV Owners Roaming Consent** project: a central, neutral consent re
 - **Fail-Closed Evaluation (`com.evpnc.consent.decision.service`)**: `ConsentDecisionService` verifies active non-expired grant, requested data-category subset (`RC-GATE-003`), and active KVKK Art. 9 cross-border safeguard (`RC-SFG-001`), failing closed to `DENY` on missing, expired, revoked, or errored state.
 - **Async CloudEvents Audit Sink (`com.evpnc.consent.decision.audit`)**: Virtual-thread `AsyncDecisionAuditSink` emits `ev.consent.decision-logged.v1` events with `ADR-0010` CloudEvents headers without blocking the evaluation hot path.
 - **REST, Observability & Sunset Filter (`com.evpnc.consent.decision.api`, `com.evpnc.consent.decision.web`)**:
-  - `POST /v1/decisions:evaluate` (requires `X-Tenant-Id`)
+  - `POST /v1/decisions/evaluate` (canonical OpenAPI 3.1 path; `POST /v1/decisions:evaluate` retained as backward-compatible alias; requires `X-Tenant-Id`)
   - `POST /v1/projections/grants` (requires `X-Tenant-Id`)
   - `POST /v1/projections/safeguards` (requires `X-Tenant-Id`)
   - `/actuator/health`, `/actuator/health/liveness`, `/actuator/health/readiness`
   - `@RestControllerAdvice` `DecisionExceptionHandler` returning RFC 9457 `ProblemDetail` (`application/problem+json`).
-  - `ApiObservabilityAndSunsetFilter`: propagates `X-Request-ID` and W3C `traceparent` headers on every PDP response and emits RFC 8594 `Deprecation: true`, `Sunset: Wed, 30 Jun 2027 23:59:59 GMT`, and `Link: </v1/decisions:evaluate>; rel="sunset"` headers on legacy `/api/v1/*` alias paths.
+  - `ApiObservabilityAndSunsetFilter`: propagates `X-Request-ID` and W3C `traceparent` headers on every PDP response and emits RFC 8594 `Deprecation: true`, `Sunset: Wed, 30 Jun 2027 23:59:59 GMT`, and `Link: </v1/decisions/evaluate>; rel="sunset"` headers on legacy `/api/v1/*` alias paths.
 
 ## Tech Stack
 

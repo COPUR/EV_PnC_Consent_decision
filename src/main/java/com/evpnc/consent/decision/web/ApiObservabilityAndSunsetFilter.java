@@ -42,7 +42,7 @@ public class ApiObservabilityAndSunsetFilter extends OncePerRequestFilter {
         if (uri != null && uri.startsWith("/api/v1/")) {
             response.setHeader("Deprecation", "true");
             response.setHeader("Sunset", SUNSET_DATE);
-            response.addHeader("Link", "</v1/decisions:evaluate>; rel=\"sunset\"");
+            response.addHeader("Link", "</v1/decisions/evaluate>; rel=\"sunset\"");
         }
         filterChain.doFilter(request, response);
     }

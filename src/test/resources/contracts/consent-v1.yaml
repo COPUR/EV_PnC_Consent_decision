@@ -1,0 +1,2745 @@
+openapi: 3.1.0
+jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
+info:
+  title: EV Owners Roaming Consent API
+  version: 1.0.0
+  summary: Central consent registry, Policy Decision Point (PDP), KVKK safeguards, and data-subject rights APIs.
+  description: |
+    Canonical OpenAPI 3.1.0 contract for the EV Owners Roaming Consent family (`EV_PnC_Consent_registry` and `EV_PnC_Consent_decision`).
+
+    Requirements traced:
+    - `RC-GATE-001`: Hub-bound token sync and roaming data transfer are gated by an explicit PDP decision.
+    - `RC-GATE-003`: Fail-closed PDP behavior; missing, expired, revoked, or unverifiable consent/safeguard yields `DENY`.
+    - `RC-REV-001`: Immediate consent grant revocation via controller endpoint emitting `RoamingGrantRevoked`.
+    - `RC-REC-001`: Signed ISO/IEC TS 27560 consent receipts with JWS metadata.
+
+    Cross-cutting invariants:
+    - Multi-tenant isolation via mandatory `X-Tenant-Id` header matched against the authenticated token's `tenant_id` claim/scope.
+    - Mutating POST/PATCH endpoints require `Idempotency-Key` to guarantee safe retries.
+    - All error responses use strict RFC 9457 `application/problem+json` (`ProblemDetails` with `additionalProperties: false`).
+    - All APIs carry pseudonymous `driverRef` / `vehicleRef` identifiers only; raw PII (VIN, plate, TCKN, phone, email) is forbidden.
+  contact:
+    name: EV_PnC_Consent Contracts Maintainers
+    url: https://github.com/COPUR/EV_PnC_Consent_contracts
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+servers:
+  - url: https://api.consent.evpnc.example
+    description: Türkiye production API gateway (mTLS + OAuth2/JWT)
+  - url: https://sandbox.consent.evpnc.example
+    description: Non-production contract sandbox
+tags:
+  - name: Grants
+    description: Consent grant lifecycle, revocation (`RC-REV-001`), and signed ISO/IEC TS 27560 receipts (`RC-REC-001`).
+  - name: Decisions
+    description: Fail-closed Policy Decision Point (PDP) evaluation (`RC-GATE-001`, `RC-GATE-003`).
+  - name: Safeguards
+    description: DPO cross-border transfer safeguard registry under KVKK Art. 9 (`RC-LEGAL-001..003`).
+  - name: Notices
+    description: Versioned privacy notices with canonical SHA-256 content hashes (`RC-CAT-003`).
+  - name: RightsRequests
+    description: Data-subject rights workflow under KVKK Art. 11 (access, export, rectification, erasure, withdrawal, objection).
+  - name: Propagation
+    description: Roaming-hub revocation propagation task queue and 15-minute SLA tracking (`RC-REV-002`).
+security:
+  - oauth2Client: []
+  - bearerJwt: []
+paths:
+  /v1/grants:
+    get:
+      operationId: listGrants
+      tags:
+        - Grants
+      summary: List roaming consent grants for a tenant
+      description: Returns cursor-paginated roaming consent grants scoped to `X-Tenant-Id`.
+      security:
+        - oauth2Client:
+            - consent:grants:read
+        - bearerJwt:
+            - consent:grants:read
+        - mutualTls: []
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+        - name: driverRef
+          in: query
+          required: false
+          description: Filter grants by pseudonymous driver reference.
+          schema:
+            $ref: '#/components/schemas/DriverRef'
+        - name: hubId
+          in: query
+          required: false
+          description: Filter grants by target roaming hub identifier.
+          schema:
+            $ref: '#/components/schemas/HubId'
+        - name: status
+          in: query
+          required: false
+          description: Filter grants by lifecycle status.
+          schema:
+            $ref: '#/components/schemas/GrantStatus'
+        - $ref: '#/components/parameters/CursorQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Cursor-paginated list of consent grants.
+          headers:
+            X-Correlation-Id:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GrantPage'
+        '400':
+          $ref: '#/components/responses/StrictProblem400'
+        '401':
+          $ref: '#/components/responses/StrictProblem401'
+        '403':
+          $ref: '#/components/responses/StrictProblem403'
+        '429':
+          $ref: '#/components/responses/StrictProblem429'
+        '500':
+          $ref: '#/components/responses/StrictProblem500'
+    post:
+      operationId: createGrant
+      tags:
+        - Grants
+      summary: Record a roaming consent grant and issue its signed receipt
+      description: |
+        Records an explicit roaming consent grant (`RC-REC-001`), generates an ISO/IEC TS 27560 signed receipt,
+        and publishes `RoamingGrantActive` via transactional outbox. Idempotent on `(X-Tenant-Id, Idempotency-Key)`.
+      security:
+        - oauth2Client:
+            - consent:grants:write
+        - bearerJwt:
+            - consent:grants:write
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateGrantRequest'
+      responses:
+        '201':
+          description: Consent grant created and signed receipt issued.
+          headers:
+            Location:
+              description: Canonical URI of the newly created grant.
+              schema:
+                type: string
+                format: uri
+            ETag:
+              $ref: '#/components/headers/EntityTag'
+            X-Correlation-Id:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GrantRecord'
+        '400':
+          $ref: '#/components/responses/StrictProblem400'
+        '401':
+          $ref: '#/components/responses/StrictProblem401'
+        '403':
+          $ref: '#/components/responses/StrictProblem403'
+        '409':
+          $ref: '#/components/responses/StrictProblem409'
+        '422':
+          $ref: '#/components/responses/StrictProblem422'
+        '429':
+          $ref: '#/components/responses/StrictProblem429'
+        '500':
+          $ref: '#/components/responses/StrictProblem500'
+  /v1/grants/{grantId}:
+    get:
+      operationId: getGrant
+      tags:
+        - Grants
+      summary: Retrieve a roaming consent grant
+      description: Returns the current state and metadata of a single grant scoped to `X-Tenant-Id`.
+      security:
+        - oauth2Client:
+            - consent:grants:read
+        - bearerJwt:
+            - consent:grants:read
+        - mutualTls: []
+      parameters:
+        - $ref: '#/components/parameters/GrantIdPath'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+      responses:
+        '200':
+          description: Consent grant details.
+          headers:
+            ETag:
+              $ref: '#/components/headers/EntityTag'
+            X-Correlation-Id:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GrantRecord'
+        '400':
+          $ref: '#/components/responses/StrictProblem400'
+        '401':
+          $ref: '#/components/responses/StrictProblem401'
+        '403':
+          $ref: '#/components/responses/StrictProblem403'
+        '404':
+          $ref: '#/components/responses/StrictProblem404'
+        '429':
+          $ref: '#/components/responses/StrictProblem429'
+        '500':
+          $ref: '#/components/responses/StrictProblem500'
+  /v1/grants/{grantId}/revoke:
+    post:
+      operationId: revokeGrant
+      tags:
+        - Grants
+      summary: Revoke an active roaming consent grant (`RC-REV-001`)
+      description: |
+        Controller endpoint executing consent withdrawal (`RC-REV-001`). Transitions the grant to `REVOKED`,
+        issues an updated revocation receipt, and emits `RoamingGrantRevoked` so downstream PDP caches and
+        roaming hubs invalidate tokens within the 15-minute SLA (`RC-REV-002`).
+      security:
+        - oauth2Client:
+            - consent:grants:revoke
+        - bearerJwt:
+            - consent:grants:revoke
+      parameters:
+        - $ref: '#/components/parameters/GrantIdPath'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RevokeGrantRequest'
+      responses:
+        '200':
+          description: Consent grant revoked and revocation propagation triggered.
+          headers:
+            ETag:
+              $ref: '#/components/headers/EntityTag'
+            X-Correlation-Id:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GrantRecord'
+        '400':
+          $ref: '#/components/responses/StrictProblem400'
+        '401':
+          $ref: '#/components/responses/StrictProblem401'
+        '403':
+          $ref: '#/components/responses/StrictProblem403'
+        '404':
+          $ref: '#/components/responses/StrictProblem404'
+        '409':
+          $ref: '#/components/responses/StrictProblem409'
+        '422':
+          $ref: '#/components/responses/StrictProblem422'
+        '429':
+          $ref: '#/components/responses/StrictProblem429'
+        '500':
+          $ref: '#/components/responses/StrictProblem500'
+  /v1/grants/{grantId}/receipt:
+    get:
+      operationId: getGrantReceipt
+      tags:
+        - Grants
+      summary: Retrieve signed ISO/IEC TS 27560 consent receipt (`RC-REC-001`)
+      description: Returns the JWS-signed consent receipt conformant to ISO/IEC TS 27560:2023 and `schemas/consent-receipt.schema.json`.
+      security:
+        - oauth2Client:
+            - consent:receipts:read
+        - bearerJwt:
+            - consent:receipts:read
+        - mutualTls: []
+      parameters:
+        - $ref: '#/components/parameters/GrantIdPath'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+      responses:
+        '200':
+          description: Signed ISO/IEC TS 27560 consent receipt.
+          headers:
+            ETag:
+              $ref: '#/components/headers/EntityTag'
+            Cache-Control:
+              description: Private caching directive preventing intermediary persistence of receipts.
+              schema:
+                type: string
+            X-Correlation-Id:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConsentReceipt'
+        '400':
+          $ref: '#/components/responses/StrictProblem400'
+        '401':
+          $ref: '#/components/responses/StrictProblem401'
+        '403':
+          $ref: '#/components/responses/StrictProblem403'
+        '404':
+          $ref: '#/components/responses/StrictProblem404'
+        '429':
+          $ref: '#/components/responses/StrictProblem429'
+        '500':
+          $ref: '#/components/responses/StrictProblem500'
+  /v1/decisions/evaluate:
+    post:
+      operationId: evaluateConsentDecision
+      tags:
+        - Decisions
+      summary: Evaluate roaming consent and safeguard gate (`RC-GATE-001`, `RC-GATE-003`)
+      description: |
+        Policy Decision Point (PDP) controller endpoint invoked by `ocpi-emsp` and `hub-gateway` prior to any
+        token sync or roaming data egress (`RC-GATE-001`). Enforces fail-closed semantics (`RC-GATE-003`):
+        clients MUST treat any non-200 error, timeout, or stale cache as `DENY`.
+      security:
+        - oauth2Client:
+            - consent:decisions:evaluate
+        - bearerJwt:
+            - consent:decisions:evaluate
+        - mutualTls: []
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DecisionEvaluateRequest'
+      responses:
+        '200':
+          description: PDP decision (`PERMIT` or fail-closed `DENY`) conformant to `schemas/decision.schema.json`.
+          headers:
+            Cache-Control:
+              description: Bounded max-age matching `ttlSeconds` (`no-store` when `DENY`).
+              schema:
+                type: string
+            X-Correlation-Id:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecisionResponse'
+        '400':
+          $ref: '#/components/responses/StrictProblem400'
+        '401':
+          $ref: '#/components/responses/StrictProblem401'
+        '403':
+          $ref: '#/components/responses/StrictProblem403'
+        '422':
+          $ref: '#/components/responses/StrictProblem422'
+        '429':
+          $ref: '#/components/responses/StrictProblem429'
+        '500':
+          $ref: '#/components/responses/StrictProblem500'
+        '503':
+          $ref: '#/components/responses/StrictProblem503'
+  /v1/safeguards:
+    get:
+      operationId: listSafeguards
+      tags:
+        - Safeguards
+      summary: List KVKK cross-border transfer safeguards
+      description: Lists DPO-managed transfer safeguards per tenant and roaming hub.
+      security:
+        - oauth2Client:
+            - consent:safeguards:read
+        - bearerJwt:
+            - consent:safeguards:read
+        - mutualTls: []
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+        - name: hubId
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/HubId'
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/SafeguardStatus'
+        - $ref: '#/components/parameters/CursorQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Cursor-paginated list of KVKK safeguards.
+          headers:
+            X-Correlation-Id:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SafeguardPage'
+        '400':
+          $ref: '#/components/responses/StrictProblem400'
+        '401':
+          $ref: '#/components/responses/StrictProblem401'
+        '403':
+          $ref: '#/components/responses/StrictProblem403'
+        '429':
+          $ref: '#/components/responses/StrictProblem429'
+        '500':
+          $ref: '#/components/responses/StrictProblem500'
+    post:
+      operationId: createSafeguard
+      tags:
+        - Safeguards
+      summary: Register a KVKK cross-border transfer safeguard
+      description: |
+        Registers a DPO safeguard record (e.g. KVKK Art. 9 standard contractual clauses and Board notification date)
+        for a roaming hub and emits `SafeguardChanged`.
+      security:
+        - oauth2Client:
+            - consent:safeguards:write
+        - bearerJwt:
+            - consent:safeguards:write
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSafeguardRequest'
+      responses:
+        '201':
+          description: Safeguard record registered.
+          headers:
+            Location:
+              description: Canonical URI of the created safeguard.
+              schema:
+                type: string
+                format: uri
+            ETag:
+              $ref: '#/components/headers/EntityTag'
+            X-Correlation-Id:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SafeguardRecord'
+        '400':
+          $ref: '#/components/responses/StrictProblem400'
+        '401':
+          $ref: '#/components/responses/StrictProblem401'
+        '403':
+          $ref: '#/components/responses/StrictProblem403'
+        '409':
+          $ref: '#/components/responses/StrictProblem409'
+        '422':
+          $ref: '#/components/responses/StrictProblem422'
+        '429':
+          $ref: '#/components/responses/StrictProblem429'
+        '500':
+          $ref: '#/components/responses/StrictProblem500'
+  /v1/safeguards/{safeguardId}:
+    get:
+      operationId: getSafeguard
+      tags:
+        - Safeguards
+      summary: Retrieve a KVKK safeguard record
+      security:
+        - oauth2Client:
+            - consent:safeguards:read
+        - bearerJwt:
+            - consent:safeguards:read
+        - mutualTls: []
+      parameters:
+        - $ref: '#/components/parameters/SafeguardIdPath'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+      responses:
+        '200':
+          description: Safeguard details.
+          headers:
+            ETag:
+              $ref: '#/components/headers/EntityTag'
+            X-Correlation-Id:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SafeguardRecord'
+        '400':
+          $ref: '#/components/responses/StrictProblem400'
+        '401':
+          $ref: '#/components/responses/StrictProblem401'
+        '403':
+          $ref: '#/components/responses/StrictProblem403'
+        '404':
+          $ref: '#/components/responses/StrictProblem404'
+        '429':
+          $ref: '#/components/responses/StrictProblem429'
+        '500':
+          $ref: '#/components/responses/StrictProblem500'
+    patch:
+      operationId: updateSafeguard
+      tags:
+        - Safeguards
+      summary: Update KVKK safeguard status or notification filing metadata
+      description: Updates safeguard lifecycle status (e.g., `ACTIVE`, `SUSPENDED`, `REVOKED`) and emits `SafeguardChanged`.
+      security:
+        - oauth2Client:
+            - consent:safeguards:write
+        - bearerJwt:
+            - consent:safeguards:write
+      parameters:
+        - $ref: '#/components/parameters/SafeguardIdPath'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+        - $ref: '#/components/parameters/IfMatchHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateSafeguardRequest'
+      responses:
+        '200':
+          description: Safeguard updated.
+          headers:
+            ETag:
+              $ref: '#/components/headers/EntityTag'
+            X-Correlation-Id:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SafeguardRecord'
+        '400':
+          $ref: '#/components/responses/StrictProblem400'
+        '401':
+          $ref: '#/components/responses/StrictProblem401'
+        '403':
+          $ref: '#/components/responses/StrictProblem403'
+        '404':
+          $ref: '#/components/responses/StrictProblem404'
+        '409':
+          $ref: '#/components/responses/StrictProblem409'
+        '412':
+          $ref: '#/components/responses/StrictProblem412'
+        '422':
+          $ref: '#/components/responses/StrictProblem422'
+        '429':
+          $ref: '#/components/responses/StrictProblem429'
+        '500':
+          $ref: '#/components/responses/StrictProblem500'
+  /v1/rights-requests:
+    get:
+      operationId: listRightsRequests
+      tags:
+        - RightsRequests
+      summary: List KVKK Art. 11 data-subject rights requests
+      security:
+        - oauth2Client:
+            - consent:rights:read
+        - bearerJwt:
+            - consent:rights:read
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+        - name: driverRef
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/DriverRef'
+        - name: requestType
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/RightsRequestType'
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/RightsRequestStatus'
+        - $ref: '#/components/parameters/CursorQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Cursor-paginated list of data-subject rights requests.
+          headers:
+            X-Correlation-Id:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RightsRequestPage'
+        '400':
+          $ref: '#/components/responses/StrictProblem400'
+        '401':
+          $ref: '#/components/responses/StrictProblem401'
+        '403':
+          $ref: '#/components/responses/StrictProblem403'
+        '429':
+          $ref: '#/components/responses/StrictProblem429'
+        '500':
+          $ref: '#/components/responses/StrictProblem500'
+    post:
+      operationId: createRightsRequest
+      tags:
+        - RightsRequests
+      summary: Submit a KVKK Art. 11 data-subject rights request
+      description: |
+        Accepts a data-subject rights request (access, export, rectification, erasure, objection, restriction)
+        with SLA deadlines (7-day operational target, 30-day KVKK statutory maximum).
+      security:
+        - oauth2Client:
+            - consent:rights:write
+        - bearerJwt:
+            - consent:rights:write
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateRightsRequest'
+      responses:
+        '202':
+          description: Data-subject rights request accepted for fulfillment.
+          headers:
+            Location:
+              description: Canonical URI of the rights request resource.
+              schema:
+                type: string
+                format: uri
+            ETag:
+              $ref: '#/components/headers/EntityTag'
+            X-Correlation-Id:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RightsRequestRecord'
+        '400':
+          $ref: '#/components/responses/StrictProblem400'
+        '401':
+          $ref: '#/components/responses/StrictProblem401'
+        '403':
+          $ref: '#/components/responses/StrictProblem403'
+        '409':
+          $ref: '#/components/responses/StrictProblem409'
+        '422':
+          $ref: '#/components/responses/StrictProblem422'
+        '429':
+          $ref: '#/components/responses/StrictProblem429'
+        '500':
+          $ref: '#/components/responses/StrictProblem500'
+  /v1/rights-requests/{requestId}:
+    get:
+      operationId: getRightsRequest
+      tags:
+        - RightsRequests
+      summary: Retrieve a data-subject rights request
+      security:
+        - oauth2Client:
+            - consent:rights:read
+        - bearerJwt:
+            - consent:rights:read
+      parameters:
+        - $ref: '#/components/parameters/RequestIdPath'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+      responses:
+        '200':
+          description: Data-subject rights request details.
+          headers:
+            ETag:
+              $ref: '#/components/headers/EntityTag'
+            X-Correlation-Id:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RightsRequestRecord'
+        '400':
+          $ref: '#/components/responses/StrictProblem400'
+        '401':
+          $ref: '#/components/responses/StrictProblem401'
+        '403':
+          $ref: '#/components/responses/StrictProblem403'
+        '404':
+          $ref: '#/components/responses/StrictProblem404'
+        '429':
+          $ref: '#/components/responses/StrictProblem429'
+        '500':
+          $ref: '#/components/responses/StrictProblem500'
+    patch:
+      operationId: updateRightsRequest
+      tags:
+        - RightsRequests
+      summary: Transition status of a data-subject rights request
+      security:
+        - oauth2Client:
+            - consent:rights:write
+        - bearerJwt:
+            - consent:rights:write
+      parameters:
+        - $ref: '#/components/parameters/RequestIdPath'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+        - $ref: '#/components/parameters/IfMatchHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateRightsRequest'
+      responses:
+        '200':
+          description: Rights request updated.
+          headers:
+            ETag:
+              $ref: '#/components/headers/EntityTag'
+            X-Correlation-Id:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RightsRequestRecord'
+        '400':
+          $ref: '#/components/responses/StrictProblem400'
+        '401':
+          $ref: '#/components/responses/StrictProblem401'
+        '403':
+          $ref: '#/components/responses/StrictProblem403'
+        '404':
+          $ref: '#/components/responses/StrictProblem404'
+        '409':
+          $ref: '#/components/responses/StrictProblem409'
+        '412':
+          $ref: '#/components/responses/StrictProblem412'
+        '422':
+          $ref: '#/components/responses/StrictProblem422'
+        '429':
+          $ref: '#/components/responses/StrictProblem429'
+        '500':
+          $ref: '#/components/responses/StrictProblem500'
+  /v1/rights-requests/{requestId}/resolve:
+    post:
+      operationId: resolveRightsRequest
+      tags:
+        - RightsRequests
+      summary: Resolve or reject a KVKK Art. 11 data-subject rights request
+      description: |
+        Adjudicates a data-subject rights request. When an `ERASURE` or `WITHDRAWAL` request transitions
+        to `RESOLVED` (or `FULFILLED`), all matching active grants for the driver are revoked immediately
+        and revocation propagation tasks are queued (`RC-REV-001`, `RC-REV-002`).
+      security:
+        - oauth2Client:
+            - consent:rights:write
+        - bearerJwt:
+            - consent:rights:write
+      parameters:
+        - $ref: '#/components/parameters/RequestIdPath'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+        - $ref: '#/components/parameters/IfMatchHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResolveRightsRequest'
+      responses:
+        '200':
+          description: Rights request resolved and any required grant revocations applied.
+          headers:
+            ETag:
+              $ref: '#/components/headers/EntityTag'
+            X-Correlation-Id:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RightsRequestRecord'
+        '400':
+          $ref: '#/components/responses/StrictProblem400'
+        '401':
+          $ref: '#/components/responses/StrictProblem401'
+        '403':
+          $ref: '#/components/responses/StrictProblem403'
+        '404':
+          $ref: '#/components/responses/StrictProblem404'
+        '409':
+          $ref: '#/components/responses/StrictProblem409'
+        '412':
+          $ref: '#/components/responses/StrictProblem412'
+        '422':
+          $ref: '#/components/responses/StrictProblem422'
+        '429':
+          $ref: '#/components/responses/StrictProblem429'
+        '500':
+          $ref: '#/components/responses/StrictProblem500'
+  /v1/notices:
+    get:
+      operationId: listNotices
+      tags:
+        - Notices
+      summary: List consent notices for a tenant
+      description: Returns cursor-paginated versioned consent notices scoped to `X-Tenant-Id`.
+      security:
+        - oauth2Client:
+            - consent:notices:read
+        - bearerJwt:
+            - consent:notices:read
+        - mutualTls: []
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+        - name: purposeCode
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/PurposeCode'
+        - name: language
+          in: query
+          required: false
+          schema:
+            type: string
+            pattern: '^[a-z]{2}(-[A-Z]{2})?$'
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/NoticeStatus'
+        - $ref: '#/components/parameters/CursorQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Cursor-paginated list of consent notices.
+          headers:
+            X-Correlation-Id:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NoticePage'
+        '400':
+          $ref: '#/components/responses/StrictProblem400'
+        '401':
+          $ref: '#/components/responses/StrictProblem401'
+        '403':
+          $ref: '#/components/responses/StrictProblem403'
+        '429':
+          $ref: '#/components/responses/StrictProblem429'
+        '500':
+          $ref: '#/components/responses/StrictProblem500'
+    post:
+      operationId: createNotice
+      tags:
+        - Notices
+      summary: Publish a versioned consent notice with canonical SHA-256 digest
+      description: |
+        Publishes a new `ACTIVE` consent notice version for an active catalogue purpose, verifies or computes
+        its canonical SHA-256 digest (`RC-CAT-003`), and supersedes any prior active version for the same
+        `(purposeCode, language)` pair within `X-Tenant-Id`.
+      security:
+        - oauth2Client:
+            - consent:notices:write
+        - bearerJwt:
+            - consent:notices:write
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateNoticeRequest'
+      responses:
+        '201':
+          description: Consent notice published.
+          headers:
+            Location:
+              description: Canonical URI of the published notice.
+              schema:
+                type: string
+                format: uri
+            ETag:
+              $ref: '#/components/headers/EntityTag'
+            X-Correlation-Id:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NoticeRecord'
+        '400':
+          $ref: '#/components/responses/StrictProblem400'
+        '401':
+          $ref: '#/components/responses/StrictProblem401'
+        '403':
+          $ref: '#/components/responses/StrictProblem403'
+        '409':
+          $ref: '#/components/responses/StrictProblem409'
+        '422':
+          $ref: '#/components/responses/StrictProblem422'
+        '429':
+          $ref: '#/components/responses/StrictProblem429'
+        '500':
+          $ref: '#/components/responses/StrictProblem500'
+  /v1/notices/{noticeId}:
+    get:
+      operationId: getNotice
+      tags:
+        - Notices
+      summary: Retrieve a consent notice by identifier
+      security:
+        - oauth2Client:
+            - consent:notices:read
+        - bearerJwt:
+            - consent:notices:read
+        - mutualTls: []
+      parameters:
+        - $ref: '#/components/parameters/NoticeIdPath'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+      responses:
+        '200':
+          description: Consent notice details.
+          headers:
+            ETag:
+              $ref: '#/components/headers/EntityTag'
+            X-Correlation-Id:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NoticeRecord'
+        '400':
+          $ref: '#/components/responses/StrictProblem400'
+        '401':
+          $ref: '#/components/responses/StrictProblem401'
+        '403':
+          $ref: '#/components/responses/StrictProblem403'
+        '404':
+          $ref: '#/components/responses/StrictProblem404'
+        '429':
+          $ref: '#/components/responses/StrictProblem429'
+        '500':
+          $ref: '#/components/responses/StrictProblem500'
+  /v1/propagation/tasks:
+    get:
+      operationId: listPropagationTasks
+      tags:
+        - Propagation
+      summary: List roaming-hub revocation propagation tasks (`RC-REV-002`)
+      description: Returns revocation propagation tasks with 15-minute `dueAt` SLA status scoped to `X-Tenant-Id`.
+      security:
+        - oauth2Client:
+            - consent:propagation:read
+        - bearerJwt:
+            - consent:propagation:read
+        - mutualTls: []
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+        - name: hubId
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/HubId'
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/PropagationStatus'
+        - name: grantId
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/Uuid'
+        - $ref: '#/components/parameters/CursorQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Cursor-paginated list of revocation propagation tasks.
+          headers:
+            X-Correlation-Id:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PropagationTaskPage'
+        '400':
+          $ref: '#/components/responses/StrictProblem400'
+        '401':
+          $ref: '#/components/responses/StrictProblem401'
+        '403':
+          $ref: '#/components/responses/StrictProblem403'
+        '429':
+          $ref: '#/components/responses/StrictProblem429'
+        '500':
+          $ref: '#/components/responses/StrictProblem500'
+  /v1/propagation/dispatch:
+    post:
+      operationId: dispatchPendingPropagationTasks
+      tags:
+        - Propagation
+      summary: Dispatch pending and retryable revocation propagation tasks (`RC-REV-002`)
+      description: Triggers delivery of `PENDING` and `FAILED_RETRYABLE` revocation tasks within `X-Tenant-Id`.
+      security:
+        - oauth2Client:
+            - consent:propagation:write
+        - bearerJwt:
+            - consent:propagation:write
+        - mutualTls: []
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DispatchPropagationRequest'
+      responses:
+        '200':
+          description: Batch dispatch summary and updated propagation tasks.
+          headers:
+            X-Correlation-Id:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DispatchPropagationResponse'
+        '400':
+          $ref: '#/components/responses/StrictProblem400'
+        '401':
+          $ref: '#/components/responses/StrictProblem401'
+        '403':
+          $ref: '#/components/responses/StrictProblem403'
+        '409':
+          $ref: '#/components/responses/StrictProblem409'
+        '429':
+          $ref: '#/components/responses/StrictProblem429'
+        '500':
+          $ref: '#/components/responses/StrictProblem500'
+  /v1/propagation/tasks/{taskId}/ack:
+    post:
+      operationId: acknowledgePropagationTask
+      tags:
+        - Propagation
+      summary: Acknowledge delivery of a revocation propagation task (`RC-REV-002`)
+      description: Records roaming-hub delivery acknowledgement for a `PENDING` or `FAILED_RETRYABLE` propagation task.
+      security:
+        - oauth2Client:
+            - consent:propagation:write
+        - bearerJwt:
+            - consent:propagation:write
+        - mutualTls: []
+      parameters:
+        - $ref: '#/components/parameters/TaskIdPath'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AckPropagationTaskRequest'
+      responses:
+        '200':
+          description: Propagation task acknowledged as `DELIVERED`.
+          headers:
+            X-Correlation-Id:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PropagationTaskRecord'
+        '400':
+          $ref: '#/components/responses/StrictProblem400'
+        '401':
+          $ref: '#/components/responses/StrictProblem401'
+        '403':
+          $ref: '#/components/responses/StrictProblem403'
+        '404':
+          $ref: '#/components/responses/StrictProblem404'
+        '409':
+          $ref: '#/components/responses/StrictProblem409'
+        '429':
+          $ref: '#/components/responses/StrictProblem429'
+        '500':
+          $ref: '#/components/responses/StrictProblem500'
+components:
+  securitySchemes:
+    oauth2Client:
+      type: oauth2
+      description: OAuth 2.1 / OIDC client authorization with tenant-scoped granular permissions (PKCE required for public clients).
+      flows:
+        authorizationCode:
+          authorizationUrl: https://auth.evpnc.example/oauth2/authorize
+          tokenUrl: https://auth.evpnc.example/oauth2/token
+          scopes:
+            consent:grants:read: Read consent grants within the authorized tenant
+            consent:grants:write: Create roaming consent grants within the authorized tenant
+            consent:grants:revoke: Revoke roaming consent grants within the authorized tenant
+            consent:receipts:read: Retrieve signed ISO/IEC TS 27560 consent receipts
+            consent:decisions:evaluate: Evaluate PDP roaming consent decisions
+            consent:safeguards:read: Read KVKK cross-border transfer safeguard records
+            consent:safeguards:write: Register or update KVKK safeguard records (DPO privilege)
+            consent:notices:read: Read versioned consent notices
+            consent:notices:write: Publish versioned consent notices
+            consent:rights:read: Read KVKK Art. 11 data-subject rights requests
+            consent:rights:write: Submit or adjudicate data-subject rights requests
+            consent:propagation:read: Inspect roaming-hub revocation propagation tasks
+            consent:propagation:write: Dispatch and acknowledge revocation propagation tasks
+        clientCredentials:
+          tokenUrl: https://auth.evpnc.example/oauth2/token
+          scopes:
+            consent:grants:read: Read consent grants for internal services
+            consent:grants:write: Record grants from e-Devlet bridge or trusted channels
+            consent:grants:revoke: Propagate consent revocations
+            consent:receipts:read: Fetch signed consent receipts for verification
+            consent:decisions:evaluate: Query PDP decision endpoint from ocpi-emsp and hub-gateway
+            consent:safeguards:read: Read active transfer safeguards
+            consent:safeguards:write: Manage transfer safeguards via DPO service
+            consent:notices:read: Read versioned consent notices
+            consent:notices:write: Publish versioned consent notices
+            consent:rights:read: Read rights requests
+            consent:rights:write: Create or fulfill rights requests
+            consent:propagation:read: Read revocation propagation tasks
+            consent:propagation:write: Dispatch and acknowledge propagation tasks
+    bearerJwt:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Internal gateway-translated short-lived JWT carrying `sub`, `tenant_id`, and `scope` claims.
+    mutualTls:
+      type: mutualTLS
+      description: X.509 mutual TLS client identity for internal service-to-service callers (`ocpi-emsp`, `hub-gateway`).
+  headers:
+    EntityTag:
+      description: Opaque version tag (`"v1"`) for optimistic concurrency control via `If-Match`.
+      schema:
+        type: string
+    CorrelationId:
+      description: Distributed correlation identifier echoed back from `X-Correlation-Id` or generated at ingress.
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 128
+    RetryAfter:
+      description: Seconds to wait before retrying after rate-limiting or transient unavailability.
+      schema:
+        type: integer
+        minimum: 1
+  parameters:
+    TenantIdHeader:
+      name: X-Tenant-Id
+      in: header
+      required: true
+      description: Mandatory multi-tenant eMSP partition identifier. Must match the caller's authorized `tenant_id` claim/scope.
+      schema:
+        $ref: '#/components/schemas/TenantId'
+    IdempotencyKeyHeader:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Client-supplied idempotency key unique per logical write operation within a tenant.
+      schema:
+        type: string
+        minLength: 16
+        maxLength: 128
+        pattern: '^[a-zA-Z0-9._-]+$'
+    CorrelationIdHeader:
+      name: X-Correlation-Id
+      in: header
+      required: false
+      description: Optional client correlation identifier propagated across logs, audit records, and events.
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 128
+    IfMatchHeader:
+      name: If-Match
+      in: header
+      required: false
+      description: Expected current ETag for optimistic concurrency verification.
+      schema:
+        type: string
+    GrantIdPath:
+      name: grantId
+      in: path
+      required: true
+      description: Unique consent grant UUID.
+      schema:
+        $ref: '#/components/schemas/Uuid'
+    SafeguardIdPath:
+      name: safeguardId
+      in: path
+      required: true
+      description: Unique KVKK safeguard UUID.
+      schema:
+        $ref: '#/components/schemas/Uuid'
+    RequestIdPath:
+      name: requestId
+      in: path
+      required: true
+      description: Unique data-subject rights request UUID.
+      schema:
+        $ref: '#/components/schemas/Uuid'
+    NoticeIdPath:
+      name: noticeId
+      in: path
+      required: true
+      description: Unique consent notice UUID.
+      schema:
+        $ref: '#/components/schemas/Uuid'
+    TaskIdPath:
+      name: taskId
+      in: path
+      required: true
+      description: Unique revocation propagation task UUID.
+      schema:
+        $ref: '#/components/schemas/Uuid'
+    CursorQuery:
+      name: cursor
+      in: query
+      required: false
+      description: Opaque cursor token returned by a previous page response.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 256
+    LimitQuery:
+      name: limit
+      in: query
+      required: false
+      description: Maximum number of records to return per page.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 50
+  responses:
+    StrictProblem400:
+      description: Bad Request (RFC 9457 strict problem details).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    StrictProblem401:
+      description: Unauthorized — missing, expired, or invalid credentials.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    StrictProblem403:
+      description: Forbidden — missing scope or cross-tenant access denied.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    StrictProblem404:
+      description: Not Found — resource does not exist within tenant scope.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    StrictProblem409:
+      description: Conflict — invalid state transition or idempotency key payload mismatch.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    StrictProblem412:
+      description: Precondition Failed — `If-Match` ETag mismatch.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+        
+    StrictProblem422:
+      description: Unprocessable Entity — domain validation failure (e.g., missing notice hash or invalid purpose).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    StrictProblem429:
+      description: Too Many Requests — rate limit exceeded.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    StrictProblem500:
+      description: Internal Server Error — callers of PDP MUST fail closed as `DENY` (`RC-GATE-003`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    StrictProblem503:
+      description: Service Unavailable — PDP unavailable; callers MUST fail closed as `DENY` (`RC-GATE-003`).
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+  schemas:
+    Uuid:
+      type: string
+      format: uuid
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    TenantId:
+      type: string
+      minLength: 3
+      maxLength: 64
+      pattern: '^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$'
+    DriverRef:
+      type: string
+      minLength: 8
+      maxLength: 128
+      pattern: '^drv_[a-zA-Z0-9_-]{6,124}$'
+    HubId:
+      type: string
+      minLength: 2
+      maxLength: 32
+      pattern: '^[a-z0-9][a-z0-9-]{1,31}$'
+    Sha256Hex:
+      type: string
+      minLength: 64
+      maxLength: 64
+      pattern: '^[a-f0-9]{64}$'
+    PurposeCode:
+      type: string
+      enum:
+        - ROAMING_TOKEN_SYNC
+        - ROAMING_AUTHORIZATION
+        - ROAMING_SESSION_AND_CDR
+        - PNC_CERT_PROVISIONING
+        - ROAMING_TARIFF_AND_BILLING
+    DataCategory:
+      type: string
+      enum:
+        - TOKEN_UID
+        - EMAID_CONTRACT_REF
+        - EVCO_ID
+        - CHARGING_SESSION_REF
+        - CDR_SETTLEMENT_DATA
+        - VEHICLE_BINDING_REF
+    ConsentSource:
+      type: string
+      enum:
+        - MOBILE_APP
+        - WEB_PORTAL
+        - EDEVLET_BRIDGE
+        - DPO_CONSOLE
+    CollectionMethod:
+      type: string
+      enum:
+        - EXPLICIT_OPT_IN
+        - LAYERED_CONSENT_SCREEN
+        - EDEVLET_CONSENT_BRIDGE
+        - DPO_ASSISTED
+    GrantStatus:
+      type: string
+      enum:
+        - ACTIVE
+        - REVOKED
+        - EXPIRED
+        - SUPERSEDED
+    RevocationReasonCode:
+      type: string
+      enum:
+        - USER_WITHDREW_CONSENT
+        - DPO_ORDER
+        - UPSTREAM_EDEVLET_REVOKED
+        - VEHICLE_SOLD
+        - TENANT_TERMINATED
+    SafeguardMechanism:
+      type: string
+      enum:
+        - KVKK_ADEQUACY_DECISION
+        - KVKK_STANDARD_CONTRACT
+        - KVKK_BINDING_CORPORATE_RULES
+        - KVKK_BOARD_AUTHORIZATION
+    SafeguardStatus:
+      type: string
+      enum:
+        - ACTIVE
+        - PENDING_NOTIFICATION
+        - SUSPENDED
+        - EXPIRED
+        - REVOKED
+    RightsRequestType:
+      type: string
+      enum:
+        - ACCESS
+        - EXPORT
+        - RECTIFICATION
+        - ERASURE
+        - WITHDRAWAL
+        - OBJECTION
+        - RESTRICTION
+    RightsRequestStatus:
+      type: string
+      enum:
+        - OPEN
+        - IN_PROGRESS
+        - RESOLVED
+        - SUBMITTED
+        - IN_REVIEW
+        - FULFILLED
+        - PARTIALLY_FULFILLED
+        - REJECTED
+    NoticeStatus:
+      type: string
+      enum:
+        - ACTIVE
+        - SUPERSEDED
+        - WITHDRAWN
+    PropagationStatus:
+      type: string
+      enum:
+        - PENDING
+        - DELIVERED
+        - FAILED_RETRYABLE
+        - DEAD_LETTER
+    ProblemDetails:
+      type: object
+      description: Strict RFC 9457 Problem Details payload for machine-readable error handling.
+      additionalProperties: false
+      required:
+        - type
+        - title
+        - status
+        - code
+        - detail
+        - instance
+      properties:
+        type:
+          type: string
+          format: uri
+        title:
+          type: string
+          minLength: 1
+          maxLength: 256
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+        code:
+          type: string
+          pattern: '^[a-z0-9_]+$'
+          description: Stable machine-readable error code (e.g., `tenant_scope_mismatch`, `idempotency_conflict`).
+        detail:
+          type: string
+          minLength: 1
+          maxLength: 1024
+        instance:
+          type: string
+          minLength: 1
+          maxLength: 512
+        correlationId:
+          type: string
+          minLength: 8
+          maxLength: 128
+        errors:
+          type: array
+          items:
+            $ref: '#/components/schemas/FieldValidationError'
+    FieldValidationError:
+      type: object
+      additionalProperties: false
+      required:
+        - field
+        - code
+        - message
+      properties:
+        field:
+          type: string
+          minLength: 1
+        code:
+          type: string
+          pattern: '^[a-z0-9_]+$'
+        message:
+          type: string
+          minLength: 1
+    CreateGrantRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - driverRef
+        - hubId
+        - purposes
+        - dataCategories
+        - noticeId
+        - noticeVersion
+        - noticeHashSha256
+        - collectionMethod
+        - source
+        - language
+      properties:
+        driverRef:
+          $ref: '#/components/schemas/DriverRef'
+        hubId:
+          $ref: '#/components/schemas/HubId'
+        purposes:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/PurposeCode'
+        dataCategories:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/DataCategory'
+        noticeId:
+          type: string
+          minLength: 2
+          maxLength: 64
+        noticeVersion:
+          type: string
+          pattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
+        noticeHashSha256:
+          $ref: '#/components/schemas/Sha256Hex'
+        collectionMethod:
+          $ref: '#/components/schemas/CollectionMethod'
+        source:
+          $ref: '#/components/schemas/ConsentSource'
+        sourceEventId:
+          type:
+            - string
+            - 'null'
+          minLength: 8
+          maxLength: 128
+        language:
+          type: string
+          pattern: '^[a-z]{2}(-[A-Z]{2})?$'
+        expiresAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+    GrantRecord:
+      type: object
+      additionalProperties: false
+      required:
+        - grantId
+        - tenantId
+        - version
+        - driverRef
+        - hubId
+        - purposes
+        - dataCategories
+        - status
+        - source
+        - collectionMethod
+        - noticeId
+        - noticeVersion
+        - noticeHashSha256
+        - safeguardId
+        - latestReceiptId
+        - grantedAt
+        - expiresAt
+        - revokedAt
+        - updatedAt
+      properties:
+        grantId:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        version:
+          type: integer
+          minimum: 1
+        driverRef:
+          $ref: '#/components/schemas/DriverRef'
+        hubId:
+          $ref: '#/components/schemas/HubId'
+        purposes:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/PurposeCode'
+        dataCategories:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/DataCategory'
+        status:
+          $ref: '#/components/schemas/GrantStatus'
+        source:
+          $ref: '#/components/schemas/ConsentSource'
+        collectionMethod:
+          $ref: '#/components/schemas/CollectionMethod'
+        noticeId:
+          type: string
+        noticeVersion:
+          type: string
+          pattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
+        noticeHashSha256:
+          $ref: '#/components/schemas/Sha256Hex'
+        safeguardId:
+          $ref: '#/components/schemas/Uuid'
+        latestReceiptId:
+          $ref: '#/components/schemas/Uuid'
+        grantedAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+        revokedAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    GrantPage:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/GrantRecord'
+        nextCursor:
+          type:
+            - string
+            - 'null'
+    RevokeGrantRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - reasonCode
+        - initiatedBy
+      properties:
+        reasonCode:
+          $ref: '#/components/schemas/RevocationReasonCode'
+        initiatedBy:
+          type: string
+          enum:
+            - DATA_SUBJECT
+            - DPO
+            - EDEVLET_BRIDGE
+            - SYSTEM
+        reasonDetail:
+          type:
+            - string
+            - 'null'
+          maxLength: 512
+    ConsentReceipt:
+      type: object
+      description: ISO/IEC TS 27560:2023 consent receipt with JWS signature metadata (`RC-REC-001`), aligned with `schemas/consent-receipt.schema.json`.
+      additionalProperties: false
+      required:
+        - schemaVersion
+        - receiptId
+        - grantId
+        - tenantId
+        - version
+        - status
+        - language
+        - jurisdiction
+        - collectionMethod
+        - consentTimestamp
+        - issuedAt
+        - expiresAt
+        - piiPrincipal
+        - piiControllers
+        - services
+        - safeguard
+        - sensitivePiiCategoriesIncluded
+        - privacyNoticeUri
+        - jws
+      properties:
+        schemaVersion:
+          type: string
+          const: 'ISO/IEC TS 27560:2023'
+        receiptId:
+          $ref: '#/components/schemas/Uuid'
+        grantId:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        version:
+          type: integer
+          minimum: 1
+        status:
+          $ref: '#/components/schemas/GrantStatus'
+        language:
+          type: string
+          pattern: '^[a-z]{2}(-[A-Z]{2})?$'
+        jurisdiction:
+          type: string
+          enum:
+            - TR-KVKK
+            - EU-GDPR
+            - TR-KVKK+EU-GDPR
+        collectionMethod:
+          $ref: '#/components/schemas/CollectionMethod'
+        consentTimestamp:
+          type: string
+          format: date-time
+        issuedAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+        revokedAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+        piiPrincipal:
+          type: object
+          additionalProperties: false
+          required:
+            - driverRef
+            - channel
+            - authenticationContext
+          properties:
+            driverRef:
+              $ref: '#/components/schemas/DriverRef'
+            channel:
+              $ref: '#/components/schemas/ConsentSource'
+            authenticationContext:
+              type: string
+              enum:
+                - OIDC_LOA3
+                - EDEVLET_FAPI2
+                - APP_MFA
+                - DPO_SSO_MFA
+        piiControllers:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/ReceiptPiiController'
+        services:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/ReceiptServiceEntry'
+        safeguard:
+          $ref: '#/components/schemas/ReceiptSafeguardReference'
+        sensitivePiiCategoriesIncluded:
+          type: boolean
+        privacyNoticeUri:
+          type: string
+          format: uri
+        jws:
+          $ref: '#/components/schemas/ReceiptJwsMetadata'
+    ReceiptPiiController:
+      type: object
+      additionalProperties: false
+      required:
+        - controllerId
+        - controllerName
+        - role
+        - countryCode
+        - contactUri
+      properties:
+        controllerId:
+          type: string
+          minLength: 2
+          maxLength: 64
+          pattern: '^[a-zA-Z0-9._-]+$'
+        controllerName:
+          type: string
+          minLength: 2
+          maxLength: 160
+        role:
+          type: string
+          enum:
+            - DATA_CONTROLLER
+            - JOINT_CONTROLLER
+            - DATA_PROCESSOR
+            - CROSS_BORDER_RECIPIENT
+        countryCode:
+          type: string
+          pattern: '^[A-Z]{2}$'
+        contactUri:
+          type: string
+          format: uri
+        privacyPolicyUri:
+          type: string
+          format: uri
+    ReceiptServiceEntry:
+      type: object
+      additionalProperties: false
+      required:
+        - serviceId
+        - serviceName
+        - purposes
+      properties:
+        serviceId:
+          type: string
+          minLength: 2
+          maxLength: 64
+        serviceName:
+          type: string
+          minLength: 2
+          maxLength: 160
+        purposes:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/ReceiptPurposeSpecification'
+    ReceiptPurposeSpecification:
+      type: object
+      additionalProperties: false
+      required:
+        - purposeId
+        - purposeCode
+        - purposeDescription
+        - lawfulBasis
+        - consentType
+        - noticeId
+        - noticeVersion
+        - noticeHashSha256
+        - dataCategories
+        - processingLocations
+        - retentionPeriodDays
+        - withdrawalUri
+      properties:
+        purposeId:
+          type: string
+          minLength: 2
+          maxLength: 64
+        purposeCode:
+          $ref: '#/components/schemas/PurposeCode'
+        purposeDescription:
+          type: string
+          minLength: 5
+          maxLength: 512
+        lawfulBasis:
+          type: string
+          enum:
+            - EXPLICIT_CONSENT
+            - CONTRACT_PERFORMANCE
+            - LEGAL_OBLIGATION
+        consentType:
+          type: string
+          enum:
+            - EXPLICIT
+            - RECONFIRMED
+        noticeId:
+          type: string
+          minLength: 2
+          maxLength: 64
+        noticeVersion:
+          type: string
+          pattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
+        noticeHashSha256:
+          $ref: '#/components/schemas/Sha256Hex'
+        dataCategories:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/DataCategory'
+        processingLocations:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            type: string
+            pattern: '^[A-Z]{2}$'
+        retentionPeriodDays:
+          type: integer
+          minimum: 1
+          maximum: 3650
+        withdrawalUri:
+          type: string
+          format: uri
+    ReceiptSafeguardReference:
+      type: object
+      additionalProperties: false
+      required:
+        - safeguardId
+        - hubId
+        - mechanism
+        - destinationCountry
+        - boardNotificationDate
+      properties:
+        safeguardId:
+          $ref: '#/components/schemas/Uuid'
+        hubId:
+          $ref: '#/components/schemas/HubId'
+        mechanism:
+          $ref: '#/components/schemas/SafeguardMechanism'
+        destinationCountry:
+          type: string
+          pattern: '^[A-Z]{2}$'
+        boardNotificationRef:
+          type:
+            - string
+            - 'null'
+          minLength: 3
+          maxLength: 128
+        boardNotificationDate:
+          type:
+            - string
+            - 'null'
+          format: date
+    ReceiptJwsMetadata:
+      type: object
+      additionalProperties: false
+      required:
+        - alg
+        - kid
+        - typ
+        - canonicalization
+        - payloadDigestSha256
+        - protectedHeader
+        - signature
+        - jwksUri
+        - signedAt
+      properties:
+        alg:
+          type: string
+          enum:
+            - ES256
+            - ES384
+            - RS256
+            - PS256
+            - EdDSA
+        kid:
+          type: string
+          minLength: 4
+          maxLength: 128
+          pattern: '^[a-zA-Z0-9._:-]+$'
+        typ:
+          type: string
+          const: consent-receipt+jws
+        canonicalization:
+          type: string
+          const: RFC8785_JCS
+        payloadDigestSha256:
+          $ref: '#/components/schemas/Sha256Hex'
+        protectedHeader:
+          type: string
+          minLength: 8
+          maxLength: 1024
+          pattern: '^[A-Za-z0-9_-]+$'
+        signature:
+          type: string
+          minLength: 32
+          maxLength: 2048
+          pattern: '^[A-Za-z0-9_-]+$'
+        jwksUri:
+          type: string
+          format: uri
+        signedAt:
+          type: string
+          format: date-time
+    DecisionEvaluateRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - driverRef
+        - hubId
+        - purposeCode
+        - requestedDataCategories
+      properties:
+        driverRef:
+          $ref: '#/components/schemas/DriverRef'
+        hubId:
+          $ref: '#/components/schemas/HubId'
+        purposeCode:
+          $ref: '#/components/schemas/PurposeCode'
+        requestedDataCategories:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/DataCategory'
+        vehicleRef:
+          type:
+            - string
+            - 'null'
+          minLength: 8
+          maxLength: 128
+          pattern: '^veh_[a-zA-Z0-9_-]{6,124}$'
+        sessionContext:
+          type:
+            - object
+            - 'null'
+          additionalProperties: false
+          properties:
+            channel:
+              type: string
+              enum:
+                - OCPI_TOKEN_SYNC
+                - OCPI_AUTHORIZE
+                - PNC_CONTRACT_CERT
+            attemptId:
+              type: string
+              minLength: 8
+              maxLength: 128
+    DecisionOutcome:
+      type: string
+      enum:
+        - PERMIT
+        - DENY
+    DecisionReasonCode:
+      type: string
+      enum:
+        - GRANT_AND_SAFEGUARD_VALID
+        - NO_ACTIVE_GRANT
+        - GRANT_REVOKED
+        - GRANT_EXPIRED
+        - PURPOSE_NOT_CONSENTED
+        - DATA_CATEGORY_NOT_CONSENTED
+        - NO_VALID_SAFEGUARD
+        - SAFEGUARD_SUSPENDED
+        - SAFEGUARD_EXPIRED
+        - TENANT_MISMATCH
+        - STALE_CACHE_FAIL_CLOSED
+        - PDP_UNAVAILABLE_FAIL_CLOSED
+        - UPSTREAM_CONFLICT_RESTRICTIVE
+    DecisionResponse:
+      type: object
+      description: Policy Decision Point (PDP) evaluation result aligned with `schemas/decision.schema.json`.
+      additionalProperties: false
+      required:
+        - decisionId
+        - tenantId
+        - driverRef
+        - hubId
+        - purposeCode
+        - requestedDataCategories
+        - outcome
+        - reasonCode
+        - reasonDetail
+        - ttlSeconds
+        - failClosed
+        - evaluatedAt
+        - expiresAt
+        - grantId
+        - safeguardId
+        - policyVersion
+        - correlationId
+      properties:
+        decisionId:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        driverRef:
+          $ref: '#/components/schemas/DriverRef'
+        hubId:
+          $ref: '#/components/schemas/HubId'
+        purposeCode:
+          $ref: '#/components/schemas/PurposeCode'
+        requestedDataCategories:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/DataCategory'
+        outcome:
+          $ref: '#/components/schemas/DecisionOutcome'
+        reasonCode:
+          $ref: '#/components/schemas/DecisionReasonCode'
+        reasonDetail:
+          type: string
+          minLength: 1
+          maxLength: 512
+        ttlSeconds:
+          type: integer
+          minimum: 0
+          maximum: 900
+        failClosed:
+          type: boolean
+        evaluatedAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+        grantId:
+          type:
+            - string
+            - 'null'
+          pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        safeguardId:
+          type:
+            - string
+            - 'null'
+          pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        policyVersion:
+          type: string
+          pattern: '^v[0-9]+\.[0-9]+\.[0-9]+$'
+        correlationId:
+          type: string
+          minLength: 8
+          maxLength: 128
+      allOf:
+        - if:
+            properties:
+              outcome:
+                const: PERMIT
+            required:
+              - outcome
+          then:
+            properties:
+              reasonCode:
+                const: GRANT_AND_SAFEGUARD_VALID
+              grantId:
+                type: string
+              safeguardId:
+                type: string
+              ttlSeconds:
+                minimum: 1
+              failClosed:
+                const: false
+          else:
+            properties:
+              reasonCode:
+                not:
+                  const: GRANT_AND_SAFEGUARD_VALID
+              failClosed:
+                const: true
+    CreateSafeguardRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - hubId
+        - hubLegalEntity
+        - destinationCountry
+        - mechanism
+        - effectiveFrom
+        - approvedPurposes
+        - approvedDataCategories
+        - dpoApproverRef
+      properties:
+        hubId:
+          $ref: '#/components/schemas/HubId'
+        hubLegalEntity:
+          type: string
+          minLength: 2
+          maxLength: 160
+        destinationCountry:
+          type: string
+          pattern: '^[A-Z]{2}$'
+        mechanism:
+          $ref: '#/components/schemas/SafeguardMechanism'
+        standardContractRef:
+          type:
+            - string
+            - 'null'
+          minLength: 3
+          maxLength: 128
+        boardNotificationRef:
+          type:
+            - string
+            - 'null'
+          minLength: 3
+          maxLength: 128
+        boardNotificationDate:
+          type:
+            - string
+            - 'null'
+          format: date
+        effectiveFrom:
+          type: string
+          format: date-time
+        expiresAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+        approvedPurposes:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/PurposeCode'
+        approvedDataCategories:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/DataCategory'
+        dpoApproverRef:
+          type: string
+          minLength: 4
+          maxLength: 128
+          pattern: '^dpo_[a-zA-Z0-9_-]{3,124}$'
+    UpdateSafeguardRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        status:
+          $ref: '#/components/schemas/SafeguardStatus'
+        boardNotificationRef:
+          type:
+            - string
+            - 'null'
+          minLength: 3
+          maxLength: 128
+        boardNotificationDate:
+          type:
+            - string
+            - 'null'
+          format: date
+        expiresAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+        statusReason:
+          type:
+            - string
+            - 'null'
+          maxLength: 512
+    SafeguardRecord:
+      type: object
+      additionalProperties: false
+      required:
+        - safeguardId
+        - tenantId
+        - version
+        - hubId
+        - hubLegalEntity
+        - destinationCountry
+        - mechanism
+        - status
+        - standardContractRef
+        - boardNotificationRef
+        - boardNotificationDate
+        - effectiveFrom
+        - expiresAt
+        - approvedPurposes
+        - approvedDataCategories
+        - dpoApproverRef
+        - updatedAt
+      properties:
+        safeguardId:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        version:
+          type: integer
+          minimum: 1
+        hubId:
+          $ref: '#/components/schemas/HubId'
+        hubLegalEntity:
+          type: string
+        destinationCountry:
+          type: string
+          pattern: '^[A-Z]{2}$'
+        mechanism:
+          $ref: '#/components/schemas/SafeguardMechanism'
+        status:
+          $ref: '#/components/schemas/SafeguardStatus'
+        standardContractRef:
+          type:
+            - string
+            - 'null'
+        boardNotificationRef:
+          type:
+            - string
+            - 'null'
+        boardNotificationDate:
+          type:
+            - string
+            - 'null'
+          format: date
+        effectiveFrom:
+          type: string
+          format: date-time
+        expiresAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+        approvedPurposes:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/PurposeCode'
+        approvedDataCategories:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/DataCategory'
+        dpoApproverRef:
+          type: string
+        updatedAt:
+          type: string
+          format: date-time
+    SafeguardPage:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/SafeguardRecord'
+        nextCursor:
+          type:
+            - string
+            - 'null'
+    CreateRightsRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - driverRef
+        - requestType
+        - preferredLanguage
+        - channel
+      properties:
+        driverRef:
+          $ref: '#/components/schemas/DriverRef'
+        requestType:
+          $ref: '#/components/schemas/RightsRequestType'
+        scopeGrantIds:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Uuid'
+        reason:
+          type:
+            - string
+            - 'null'
+          maxLength: 512
+        preferredLanguage:
+          type: string
+          pattern: '^[a-z]{2}(-[A-Z]{2})?$'
+        channel:
+          $ref: '#/components/schemas/ConsentSource'
+    UpdateRightsRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - handledByRef
+      properties:
+        status:
+          $ref: '#/components/schemas/RightsRequestStatus'
+        handledByRef:
+          type: string
+          minLength: 4
+          maxLength: 128
+          pattern: '^(dpo|sys)_[a-zA-Z0-9_-]{3,124}$'
+        resolutionSummary:
+          type:
+            - string
+            - 'null'
+          maxLength: 1024
+        rejectionBasis:
+          type:
+            - string
+            - 'null'
+          maxLength: 512
+        exportBundleSha256:
+          type:
+            - string
+            - 'null'
+          pattern: '^[a-f0-9]{64}$'
+    RightsRequestRecord:
+      type: object
+      additionalProperties: false
+      required:
+        - requestId
+        - tenantId
+        - version
+        - driverRef
+        - requestType
+        - status
+        - scopeGrantIds
+        - revokedGrantIds
+        - preferredLanguage
+        - channel
+        - submittedAt
+        - targetDueAt
+        - legalDueAt
+        - fulfilledAt
+        - updatedAt
+      properties:
+        requestId:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        version:
+          type: integer
+          minimum: 1
+        driverRef:
+          $ref: '#/components/schemas/DriverRef'
+        requestType:
+          $ref: '#/components/schemas/RightsRequestType'
+        status:
+          $ref: '#/components/schemas/RightsRequestStatus'
+        scopeGrantIds:
+          type: array
+          items:
+            $ref: '#/components/schemas/Uuid'
+        revokedGrantIds:
+          type: array
+          items:
+            $ref: '#/components/schemas/Uuid'
+        preferredLanguage:
+          type: string
+          pattern: '^[a-z]{2}(-[A-Z]{2})?$'
+        channel:
+          $ref: '#/components/schemas/ConsentSource'
+        submittedAt:
+          type: string
+          format: date-time
+        targetDueAt:
+          type: string
+          format: date-time
+          description: 7-day internal SLA target.
+        legalDueAt:
+          type: string
+          format: date-time
+          description: 30-day statutory KVKK deadline.
+        fulfilledAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    RightsRequestPage:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/RightsRequestRecord'
+        nextCursor:
+          type:
+            - string
+            - 'null'
+    ResolveRightsRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          enum:
+            - IN_PROGRESS
+            - RESOLVED
+            - FULFILLED
+            - PARTIALLY_FULFILLED
+            - REJECTED
+        handledByRef:
+          type:
+            - string
+            - 'null'
+          minLength: 4
+          maxLength: 128
+          pattern: '^(dpo|sys|admin)_[a-zA-Z0-9_-]{3,124}$'
+        resolutionSummary:
+          type:
+            - string
+            - 'null'
+          maxLength: 1024
+    NoticeContentHash:
+      type: string
+      pattern: '^(sha256:)?[a-f0-9]{64}$'
+    CreateNoticeRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - purposeCode
+        - noticeVersion
+        - title
+        - content
+      properties:
+        purposeCode:
+          $ref: '#/components/schemas/PurposeCode'
+        noticeVersion:
+          type: string
+          pattern: '^v?[0-9]+\.[0-9]+\.[0-9]+$'
+        language:
+          type: string
+          pattern: '^[a-z]{2}(-[A-Z]{2})?$'
+        title:
+          type: string
+          minLength: 2
+          maxLength: 200
+        content:
+          type: string
+          minLength: 5
+          maxLength: 16384
+        contentHash:
+          type:
+            - string
+            - 'null'
+          pattern: '^(sha256:)?[a-f0-9]{64}$'
+    NoticeRecord:
+      type: object
+      additionalProperties: false
+      required:
+        - noticeId
+        - tenantId
+        - purposeCode
+        - noticeVersion
+        - language
+        - title
+        - content
+        - contentHash
+        - status
+        - publishedBy
+        - publishedAt
+        - updatedAt
+      properties:
+        noticeId:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        purposeCode:
+          $ref: '#/components/schemas/PurposeCode'
+        noticeVersion:
+          type: string
+          pattern: '^v?[0-9]+\.[0-9]+\.[0-9]+$'
+        language:
+          type: string
+          pattern: '^[a-z]{2}(-[A-Z]{2})?$'
+        title:
+          type: string
+          minLength: 2
+          maxLength: 200
+        content:
+          type: string
+          minLength: 5
+          maxLength: 16384
+        contentHash:
+          $ref: '#/components/schemas/NoticeContentHash'
+        status:
+          $ref: '#/components/schemas/NoticeStatus'
+        publishedBy:
+          type: string
+          minLength: 2
+          maxLength: 128
+        publishedAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+    NoticePage:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/NoticeRecord'
+        nextCursor:
+          type:
+            - string
+            - 'null'
+    PropagationTaskRecord:
+      type: object
+      additionalProperties: false
+      required:
+        - taskId
+        - tenantId
+        - grantId
+        - revocationEventId
+        - grantVersion
+        - driverRef
+        - hubId
+        - purposeCode
+        - reasonCode
+        - status
+        - attemptCount
+        - maxAttempts
+        - createdAt
+        - dueAt
+        - slaBreached
+        - lastAttemptAt
+        - deliveredAt
+        - lastError
+        - hubAckReference
+        - correlationId
+        - updatedAt
+      properties:
+        taskId:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        grantId:
+          $ref: '#/components/schemas/Uuid'
+        revocationEventId:
+          $ref: '#/components/schemas/Uuid'
+        grantVersion:
+          type: integer
+          minimum: 2
+        driverRef:
+          $ref: '#/components/schemas/DriverRef'
+        hubId:
+          $ref: '#/components/schemas/HubId'
+        purposeCode:
+          $ref: '#/components/schemas/PurposeCode'
+        reasonCode:
+          $ref: '#/components/schemas/RevocationReasonCode'
+        status:
+          $ref: '#/components/schemas/PropagationStatus'
+        attemptCount:
+          type: integer
+          minimum: 0
+        maxAttempts:
+          type: integer
+          minimum: 1
+        createdAt:
+          type: string
+          format: date-time
+        dueAt:
+          type: string
+          format: date-time
+          description: 15-minute revocation propagation SLA deadline (`RC-REV-002`).
+        slaBreached:
+          type: boolean
+        lastAttemptAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+        deliveredAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+        lastError:
+          type:
+            - string
+            - 'null'
+          maxLength: 512
+        hubAckReference:
+          type:
+            - string
+            - 'null'
+          maxLength: 128
+        correlationId:
+          type:
+            - string
+            - 'null'
+          minLength: 8
+          maxLength: 128
+        updatedAt:
+          type: string
+          format: date-time
+    PropagationTaskPage:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PropagationTaskRecord'
+        nextCursor:
+          type:
+            - string
+            - 'null'
+    DispatchPropagationRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        hubId:
+          type:
+            - string
+            - 'null'
+          minLength: 2
+          maxLength: 32
+          pattern: '^[a-z0-9][a-z0-9-]{1,31}$'
+    DispatchPropagationResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - tenantId
+        - processedCount
+        - deliveredCount
+        - retryableFailureCount
+        - deadLetterCount
+        - tasks
+      properties:
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        processedCount:
+          type: integer
+          minimum: 0
+        deliveredCount:
+          type: integer
+          minimum: 0
+        retryableFailureCount:
+          type: integer
+          minimum: 0
+        deadLetterCount:
+          type: integer
+          minimum: 0
+        tasks:
+          type: array
+          items:
+            $ref: '#/components/schemas/PropagationTaskRecord'
+    AckPropagationTaskRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        ackReference:
+          type:
+            - string
+            - 'null'
+          minLength: 2
+          maxLength: 128

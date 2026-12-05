@@ -22,14 +22,14 @@ class ApiObservabilityAndSunsetFilterTest {
 
         assertEquals("true", res.getHeader("Deprecation"));
         assertEquals(ApiObservabilityAndSunsetFilter.SUNSET_DATE, res.getHeader("Sunset"));
-        assertTrue(res.getHeader("Link").contains("rel=\"sunset\""));
+        assertTrue(res.getHeader("Link").contains("</v1/decisions/evaluate>; rel=\"sunset\""));
         assertNotNull(res.getHeader("X-Request-ID"));
         assertTrue(res.getHeader("traceparent").startsWith("00-"));
     }
 
     @Test
     void preservesCallerHeadersWithoutSunsetOnCanonicalPath() throws Exception {
-        MockHttpServletRequest req = new MockHttpServletRequest("POST", "/v1/decisions:evaluate");
+        MockHttpServletRequest req = new MockHttpServletRequest("POST", "/v1/decisions/evaluate");
         req.addHeader("X-Request-ID", "pdp-req-1");
         MockHttpServletResponse res = new MockHttpServletResponse();
         filter.doFilter(req, res, new MockFilterChain());

@@ -17,7 +17,8 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * REST API for fail-closed Roaming PDP evaluation ({@code POST /v1/decisions:evaluate}).
+ * REST API for fail-closed Roaming PDP evaluation ({@code POST /v1/decisions/evaluate},
+ * with backward-compatible {@code POST /v1/decisions:evaluate} alias).
  */
 @RestController
 @RequestMapping("/v1")
@@ -33,7 +34,7 @@ public class DecisionController {
         this.decisionService = Objects.requireNonNull(decisionService, "decisionService must not be null");
     }
 
-    @PostMapping("/decisions:evaluate")
+    @PostMapping({"/decisions/evaluate", "/decisions:evaluate"})
     public ResponseEntity<DecisionResponse> evaluate(
             @RequestHeader(HEADER_TENANT_ID) String tenantId,
             @RequestHeader(value = HEADER_CORRELATION_ID, required = false) String correlationHeader,

@@ -100,7 +100,7 @@ class DecisionApiIntegrationTest {
                 "requestedDataCategories", Set.of("TOKEN_UID"),
                 "correlationId", "corr-int-allow-01");
 
-        mockMvc.perform(post("/v1/decisions:evaluate")
+        mockMvc.perform(post("/v1/decisions/evaluate")
                         .header("X-Tenant-Id", TENANT)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(evalReq)))
@@ -133,7 +133,7 @@ class DecisionApiIntegrationTest {
                 .andExpect(status().isAccepted())
                 .andExpect(jsonPath("$.status").value("REVOKED"));
 
-        mockMvc.perform(post("/v1/decisions:evaluate")
+        mockMvc.perform(post("/v1/decisions/evaluate")
                         .header("X-Tenant-Id", TENANT)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(evalReq)))
@@ -152,7 +152,7 @@ class DecisionApiIntegrationTest {
 
     @Test
     void returnsProblemDetailForMissingHeaderAndTenantMismatch() throws Exception {
-        mockMvc.perform(post("/v1/decisions:evaluate")
+        mockMvc.perform(post("/v1/decisions/evaluate")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"driverRef\":\"drv_x\",\"hubId\":\"hubject\"}"))
                 .andExpect(status().isBadRequest())
