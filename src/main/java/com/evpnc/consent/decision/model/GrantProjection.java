@@ -36,6 +36,9 @@ public record GrantProjection(
         dataCategories = normalizeSet(dataCategories, "dataCategories");
         Objects.requireNonNull(status, "status must not be null");
         updatedAt = updatedAt != null ? updatedAt : Instant.now();
+        if (status == GrantStatus.REVOKED && revokedAt == null) {
+            revokedAt = updatedAt;
+        }
     }
 
     public boolean isExpiredAt(Instant instant) {

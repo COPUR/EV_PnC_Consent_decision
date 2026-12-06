@@ -1,6 +1,7 @@
 package com.evpnc.consent.decision.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.evpnc.consent.decision.audit.AsyncDecisionAuditSink;
 import com.evpnc.consent.decision.cache.BoundedDecisionCache;
@@ -17,8 +18,10 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -162,6 +165,138 @@ class ConsentDecisionServiceTest {
         DecisionResponse afterExpiry = evaluateForDriver("drv_gamma_003", Set.of("TOKEN_UID"));
         assertThat(afterExpiry.outcome()).isEqualTo(DecisionOutcome.ALLOW);
         assertThat(afterExpiry.cacheHit()).isFalse();
+    }
+
+    @Test
+    void crossPartnerRevocationImmediatelyDeniesSiblingHubWhileAllowingReConsentAndOtherPurposes() {
+        UUID sgHubject = UUID.randomUUID();
+        UUID sgGireve = UUID.randomUUID();
+        UUID gHubject = UUID.randomUUID();
+        UUID gGireve = UUID.randomUUID();
+        UUID gGireveOtherPurpose = UUID.randomUUID();
+
+        store.upsertSafeguard(activeSafeguard(sgHubject, 1, clock.instant().plusSeconds(3600)));
+        store.upsertSafeguard(new SafeguardProjection(
+                sgGireve, TENANT, 1, "gireve", "FR", "KVKK_STANDARD_CONTRACT",
+                SafeguardStatus.ACTIVE, "KVKK-SCC-2026-GIREVE",
+                clock.instant().minusSeconds(60), clock.instant().plusSeconds(3600), clock.instant()));
+
+        store.upsertGrant(activeGrant(gHubject, 1, sgHubject, Set.of("TOKEN_UID"),
+                clock.instant().plusSeconds(3600)));
+        store.upsertGrant(new GrantProjection(
+                gGireve, TENANT, 1, DRIVER, "gireve",
+                Set.of(PURPOSE), Set.of("TOKEN_UID"), GrantStatus.ACTIVE, sgGireve,
+                clock.instant().minusSeconds(10), clock.instant().plusSeconds(3600), null, clock.instant()));
+        store.upsertGrant(new GrantProjection(
+                gGireveOtherPurpose, TENANT, 1, DRIVER, "gireve",
+                Set.of("ROAMING_SESSION_AUTH"), Set.of("TOKEN_UID"), GrantStatus.ACTIVE, sgGireve,
+                clock.instant().minusSeconds(10), clock.instant().plusSeconds(3600), null, clock.instant()));
+
+        // Pre-warm cache with ALLOW on both hubject and gireve.
+        assertThat(service.evaluate(new ConsentDecisionService.EvaluateCommand(
+                TENANT, DRIVER, "hubject", PURPOSE, Set.of("TOKEN_UID"), "c1", null)).outcome())
+                .isEqualTo(DecisionOutcome.ALLOW);
+        assertThat(service.evaluate(new ConsentDecisionService.EvaluateCommand(
+                TENANT, DRIVER, "gireve", PURPOSE, Set.of("TOKEN_UID"), "c2", null)).outcome())
+                .isEqualTo(DecisionOutcome.ALLOW);
+        assertThat(cache.size()).isEqualTo(2);
+
+        // Revoke hubject grant only -> both hubject and gireve must immediately DENY / GRANT_REVOKED.
+        clock.advance(Duration.ofSeconds(5));
+        Instant revokeAt = clock.instant();
+        store.upsertGrant(new GrantProjection(
+                gHubject, TENANT, 2, DRIVER, "hubject",
+                Set.of(PURPOSE), Set.of("TOKEN_UID"), GrantStatus.REVOKED, sgHubject,
+                revokeAt.minusSeconds(15), revokeAt.plusSeconds(3600), revokeAt, revokeAt));
+
+        DecisionResponse hubjectPost = service.evaluate(new ConsentDecisionService.EvaluateCommand(
+                TENANT, DRIVER, "hubject", PURPOSE, Set.of("TOKEN_UID"), "c3", null));
+        assertThat(hubjectPost.outcome()).isEqualTo(DecisionOutcome.DENY);
+        assertThat(hubjectPost.reasonCode()).isEqualTo(DecisionReasonCode.GRANT_REVOKED);
+        assertThat(hubjectPost.failClosed()).isTrue();
+        assertThat(hubjectPost.ttlSeconds()).isZero();
+
+        DecisionResponse girevePost = service.evaluate(new ConsentDecisionService.EvaluateCommand(
+                TENANT, DRIVER, "gireve", PURPOSE, Set.of("TOKEN_UID"), "c4", null));
+        assertThat(girevePost.outcome()).isEqualTo(DecisionOutcome.DENY);
+        assertThat(girevePost.reasonCode()).isEqualTo(DecisionReasonCode.GRANT_REVOKED);
+        assertThat(girevePost.failClosed()).isTrue();
+        assertThat(girevePost.ttlSeconds()).isZero();
+
+        // Unrelated purpose on gireve remains ALLOW.
+        DecisionResponse otherPurposeResp = service.evaluate(new ConsentDecisionService.EvaluateCommand(
+                TENANT, DRIVER, "gireve", "ROAMING_SESSION_AUTH", Set.of("TOKEN_UID"), "c5", null));
+        assertThat(otherPurposeResp.outcome()).isEqualTo(DecisionOutcome.ALLOW);
+
+        // Re-consenting strictly after revokeAt (grantedAt > revokedAt) restores ALLOW on same hub & sibling hub.
+        clock.advance(Duration.ofSeconds(10));
+        Instant reConsentAt = clock.instant();
+        store.upsertGrant(new GrantProjection(
+                UUID.randomUUID(), TENANT, 1, DRIVER, "hubject",
+                Set.of(PURPOSE), Set.of("TOKEN_UID"), GrantStatus.ACTIVE, sgHubject,
+                reConsentAt, reConsentAt.plusSeconds(3600), null, reConsentAt));
+        DecisionResponse reConsentedSameHub = service.evaluate(new ConsentDecisionService.EvaluateCommand(
+                TENANT, DRIVER, "hubject", PURPOSE, Set.of("TOKEN_UID"), "c6-same", null));
+        assertThat(reConsentedSameHub.outcome()).isEqualTo(DecisionOutcome.ALLOW);
+
+        store.upsertGrant(new GrantProjection(
+                UUID.randomUUID(), TENANT, 1, DRIVER, "gireve",
+                Set.of(PURPOSE), Set.of("TOKEN_UID"), GrantStatus.ACTIVE, sgGireve,
+                reConsentAt, reConsentAt.plusSeconds(3600), null, reConsentAt));
+        DecisionResponse reConsented = service.evaluate(new ConsentDecisionService.EvaluateCommand(
+                TENANT, DRIVER, "gireve", PURPOSE, Set.of("TOKEN_UID"), "c6", null));
+        assertThat(reConsented.outcome()).isEqualTo(DecisionOutcome.ALLOW);
+
+        // Cross-tenant grantId overwrite is rejected fail-closed.
+        assertThatThrownBy(() -> store.upsertGrant(new GrantProjection(
+                gHubject, "tr-other-tenant", 3, DRIVER, "hubject",
+                Set.of(PURPOSE), Set.of("TOKEN_UID"), GrantStatus.ACTIVE, sgHubject,
+                reConsentAt, reConsentAt.plusSeconds(3600), null, reConsentAt)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("another tenant");
+    }
+
+    @Test
+    void enforcesRedisRevocationMarkerAndFailsClosedOnLookupError() {
+        UUID sgGireve = UUID.randomUUID();
+        store.upsertSafeguard(new SafeguardProjection(
+                sgGireve, TENANT, 1, "gireve", "FR", "KVKK_STANDARD_CONTRACT",
+                SafeguardStatus.ACTIVE, "KVKK-SCC-2026-GIREVE",
+                clock.instant().minusSeconds(60), clock.instant().plusSeconds(3600), clock.instant()));
+        UUID gGireve = UUID.randomUUID();
+        store.upsertGrant(new GrantProjection(
+                gGireve, TENANT, 1, DRIVER, "gireve",
+                Set.of(PURPOSE), Set.of("TOKEN_UID"), GrantStatus.ACTIVE, sgGireve,
+                clock.instant().minusSeconds(30), clock.instant().plusSeconds(3600), null, clock.instant()));
+
+        AtomicBoolean failRedis = new AtomicBoolean(false);
+        UUID remoteRevokedId = UUID.randomUUID();
+        ConsentDecisionService redisBacked = new ConsentDecisionService(
+                store,
+                cache,
+                auditSink,
+                clock,
+                60,
+                900,
+                (t, d, p) -> {
+                    if (failRedis.get()) {
+                        throw new IllegalStateException("redis timeout");
+                    }
+                    return Optional.of(new ConsentDecisionService.RevocationMarker(
+                            remoteRevokedId, 2L, clock.instant()));
+                });
+
+        DecisionResponse deniedByMarker = redisBacked.evaluate(new ConsentDecisionService.EvaluateCommand(
+                TENANT, DRIVER, "gireve", PURPOSE, Set.of("TOKEN_UID"), "c-redis-1", null));
+        assertThat(deniedByMarker.outcome()).isEqualTo(DecisionOutcome.DENY);
+        assertThat(deniedByMarker.reasonCode()).isEqualTo(DecisionReasonCode.GRANT_REVOKED);
+
+        failRedis.set(true);
+        DecisionResponse failedClosed = redisBacked.evaluate(new ConsentDecisionService.EvaluateCommand(
+                TENANT, DRIVER, "gireve", PURPOSE, Set.of("TOKEN_UID"), "c-redis-2", null));
+        assertThat(failedClosed.outcome()).isEqualTo(DecisionOutcome.DENY);
+        assertThat(failedClosed.reasonCode()).isEqualTo(DecisionReasonCode.PDP_UNAVAILABLE_FAIL_CLOSED);
+        assertThat(failedClosed.failClosed()).isTrue();
     }
 
     private DecisionResponse evaluate(Set<String> categories) {
