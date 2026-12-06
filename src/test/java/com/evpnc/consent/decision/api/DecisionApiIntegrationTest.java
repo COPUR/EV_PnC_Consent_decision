@@ -8,6 +8,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.evpnc.consent.decision.audit.AsyncDecisionAuditSink;
+import com.evpnc.consent.decision.auth.LocalOidcIssuerService;
 import com.evpnc.consent.decision.projection.ConsentReadModelStore;
 import java.time.Instant;
 import java.util.Map;
@@ -40,10 +41,19 @@ class DecisionApiIntegrationTest {
     @Autowired
     private AsyncDecisionAuditSink auditSink;
 
+    @Autowired
+    private LocalOidcIssuerService localIssuerService;
+
+    private String bearerToken;
+
     @BeforeEach
     void resetState() {
         readModelStore.clear();
         auditSink.clear();
+        bearerToken = localIssuerService.authenticateAndIssue(
+                "operator", "local-dev-operator-pass", TENANT, "http://localhost")
+                .orElseThrow()
+                .accessToken();
     }
 
     @Test
@@ -66,6 +76,7 @@ class DecisionApiIntegrationTest {
                 Map.entry("updatedAt", now.toString()));
 
         mockMvc.perform(post("/v1/projections/safeguards")
+                        .header("Authorization", "Bearer " + bearerToken)
                         .header("X-Tenant-Id", TENANT)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(safeguardReq)))
@@ -87,6 +98,7 @@ class DecisionApiIntegrationTest {
                 Map.entry("updatedAt", now.toString()));
 
         mockMvc.perform(post("/v1/projections/grants")
+                        .header("Authorization", "Bearer " + bearerToken)
                         .header("X-Tenant-Id", TENANT)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(grantReq)))
@@ -101,6 +113,7 @@ class DecisionApiIntegrationTest {
                 "correlationId", "corr-int-allow-01");
 
         mockMvc.perform(post("/v1/decisions/evaluate")
+                        .header("Authorization", "Bearer " + bearerToken)
                         .header("X-Tenant-Id", TENANT)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(evalReq)))
@@ -127,6 +140,7 @@ class DecisionApiIntegrationTest {
                 Map.entry("updatedAt", now.toString()));
 
         mockMvc.perform(post("/v1/projections/grants")
+                        .header("Authorization", "Bearer " + bearerToken)
                         .header("X-Tenant-Id", TENANT)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(revokedGrant)))
@@ -134,6 +148,7 @@ class DecisionApiIntegrationTest {
                 .andExpect(jsonPath("$.status").value("REVOKED"));
 
         mockMvc.perform(post("/v1/decisions/evaluate")
+                        .header("Authorization", "Bearer " + bearerToken)
                         .header("X-Tenant-Id", TENANT)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(evalReq)))
@@ -153,6 +168,7 @@ class DecisionApiIntegrationTest {
     @Test
     void returnsProblemDetailForMissingHeaderAndTenantMismatch() throws Exception {
         mockMvc.perform(post("/v1/decisions/evaluate")
+                        .header("Authorization", "Bearer " + bearerToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"driverRef\":\"drv_x\",\"hubId\":\"hubject\"}"))
                 .andExpect(status().isBadRequest())
@@ -174,6 +190,7 @@ class DecisionApiIntegrationTest {
                 Map.entry("updatedAt", Instant.now().toString()));
 
         mockMvc.perform(post("/v1/projections/safeguards")
+                        .header("Authorization", "Bearer " + bearerToken)
                         .header("X-Tenant-Id", TENANT)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(mismatchSafeguard)))

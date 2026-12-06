@@ -6,6 +6,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.evpnc.consent.decision.audit.AsyncDecisionAuditSink;
+import com.evpnc.consent.decision.auth.LocalOidcIssuerService;
 import com.evpnc.consent.decision.model.DecisionEvaluationRequest;
 import com.evpnc.consent.decision.model.DecisionOutcome;
 import com.evpnc.consent.decision.model.DecisionReasonCode;
@@ -59,10 +60,19 @@ class OpenApiContractDriftTest {
     @Autowired
     private AsyncDecisionAuditSink auditSink;
 
+    @Autowired
+    private LocalOidcIssuerService localIssuerService;
+
+    private String bearerToken;
+
     @BeforeEach
     void reset() {
         readModelStore.clear();
         auditSink.clear();
+        bearerToken = localIssuerService.authenticateAndIssue(
+                "operator", "local-dev-operator-pass", "tr-evpnc-emsp-01", "http://localhost")
+                .orElseThrow()
+                .accessToken();
     }
 
     @Test
@@ -141,6 +151,7 @@ class OpenApiContractDriftTest {
 
         for (String path : List.of("/v1/decisions/evaluate", "/v1/decisions:evaluate")) {
             mockMvc.perform(post(path)
+                            .header("Authorization", "Bearer " + bearerToken)
                             .header("X-Tenant-Id", "tr-evpnc-emsp-01")
                             .contentType(MediaType.APPLICATION_JSON)
                             .content(body))
