@@ -62,4 +62,30 @@ class CumulativeRegressionManifestTest {
             assertThat(actualHash).isEqualTo(parts[0].trim());
         }
     }
+
+    @Test
+    void mvp3ManifestAndLockedOutboxGraderAreValid() throws IOException, NoSuchAlgorithmException {
+        String body = Files.readString(Path.of("regression/MVP-3.manifest"), StandardCharsets.UTF_8);
+        for (String req : List.of("[mvp]", "[mvp2]", "[mvp3]", "EV-J1", "EV-J2-REVOKE", "EV-J3-OUTBOX",
+                "EV-J3-GHERKIN", "DeterministicEventIdTest | PASS", "InMemoryOutboxRepositoryTest | PASS",
+                "PostgresOutboxRepositoryTest | PASS", "KafkaOutboxPublisherTest | PASS",
+                "OutboxRelayServiceTest | PASS", "DecisionOutboxControllerTest | PASS",
+                "AsyncDecisionAuditSinkTest | PASS", "CumulativeRegressionManifestTest | PASS")) {
+            assertThat(body).contains(req);
+        }
+        assertThat(body).doesNotContain("| FAIL").doesNotContain("| SKIP");
+        assertThat(Files.readString(Path.of("e2e/05_ev_j3_outbox.feature"), StandardCharsets.UTF_8))
+                .contains("@mvp", "@mvp3", "@EV-J3-OUTBOX", "@mvp-v0.3");
+        assertThat(Files.exists(Path.of("e2e/ev-j3-outbox-journey.mjs"))).isTrue();
+        List<String> lines = Files.readAllLines(Path.of("e2e/mvp3.eval.sha256"), StandardCharsets.UTF_8)
+                .stream().filter(line -> !line.isBlank()).toList();
+        assertThat(lines).hasSizeGreaterThanOrEqualTo(2);
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        for (String entry : lines) {
+            String[] parts = entry.trim().split("\\s+", 2);
+            assertThat(parts).hasSize(2);
+            assertThat(HexFormat.of().formatHex(digest.digest(Files.readAllBytes(Path.of(parts[1].trim())))))
+                    .isEqualTo(parts[0].trim());
+        }
+    }
 }

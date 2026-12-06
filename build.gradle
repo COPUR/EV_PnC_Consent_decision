@@ -27,6 +27,7 @@ dependencies {
 	implementation 'com.zaxxer:HikariCP'
 	implementation 'org.postgresql:postgresql:42.7.15'
 	implementation 'redis.clients:jedis:7.4.1'
+	implementation 'org.apache.kafka:kafka-clients'
 	testImplementation 'org.springframework.boot:spring-boot-starter-actuator-test'
 	testImplementation 'org.springframework.boot:spring-boot-starter-webmvc-test'
 	testImplementation 'org.yaml:snakeyaml:2.6'

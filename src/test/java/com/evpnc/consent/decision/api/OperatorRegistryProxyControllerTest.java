@@ -200,6 +200,26 @@ class OperatorRegistryProxyControllerTest {
                             .header("X-Tenant-Id", "   "))
                     .andExpect(status().isBadRequest())
                     .andExpect(jsonPath("$.code").value("TENANT_HEADER_BLANK"));
+
+            // 6. Outbox proxy routes: events, status, pause, resume, flush, run-once, restart, unknown
+            standalone.perform(get("/v1/operator/outbox/events").header("Authorization", "Bearer tok-1")
+                            .header("X-Tenant-Id", TENANT).param("driverRef", "drv_1").param("limit", "25"))
+                    .andExpect(status().isOk());
+            assertThat(lastPathAndQuery.get()).contains("/v1/outbox/events?").contains("limit=25");
+
+            standalone.perform(get("/v1/operator/outbox/status").header("X-Tenant-Id", TENANT)
+                            .param("driverRef", "drv_1")).andExpect(status().isOk());
+            assertThat(lastPathAndQuery.get()).isEqualTo("/v1/outbox/status?driverRef=drv_1");
+
+            for (String action : new String[] {"pause", "resume", "flush", "run-once", "restart"}) {
+                standalone.perform(post("/v1/operator/outbox/relay/" + action)
+                                .header("Authorization", "Bearer tok-1").header("X-Tenant-Id", TENANT)
+                                .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isOk());
+                assertThat(lastPathAndQuery.get()).isEqualTo("run-once".equals(action)
+                        ? "/v1/outbox/relay/flush" : "/v1/outbox/relay/" + action);
+            }
+            standalone.perform(post("/v1/operator/outbox/relay/bogus").header("X-Tenant-Id", TENANT))
+                    .andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value("UNKNOWN_RELAY_ACTION"));
         } finally {
             server.stop(0);
         }

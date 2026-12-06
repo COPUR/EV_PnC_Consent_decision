@@ -1,77 +1,60 @@
 package com.evpnc.consent.decision.model;
 
+import com.evpnc.consent.decision.outbox.DeterministicEventId;
+import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.Map;
 import java.util.UUID;
 
-/**
- * Async audit event emitted to topic {@code ev.consent.decision-logged.v1} with CloudEvents headers.
- */
+/** Async audit event emitted to topic {@code ev.consent.decision-logged.v1} with CloudEvents headers. */
 public record DecisionLoggedEvent(
-        Map<String, String> headers,
-        UUID eventId,
-        String eventType,
-        int eventVersion,
-        String specVersion,
-        Instant occurredAt,
-        String source,
-        UUID subject,
-        String tenantId,
-        String correlationId,
-        String dataClassification,
-        DecisionPayload payload) {
+        Map<String, String> headers, UUID eventId, String eventType, int eventVersion, String specVersion,
+        Instant occurredAt, String source, UUID subject, String tenantId, String correlationId,
+        String dataClassification, DecisionPayload payload, Long sequenceNo) {
 
     public static final String TOPIC = "ev.consent.decision-logged.v1";
     public static final String CE_SOURCE = "urn:evpnc:service:consent-decision";
     public static final String SPEC_VERSION = "1.0";
     public static final String DATA_CLASSIFICATION = "pseudonymous";
+    private static final SecureRandom TRACE_RNG = new SecureRandom();
+    private static final String ZERO_TRACE_ID = "00000000000000000000000000000000";
 
-    public static DecisionLoggedEvent fromDecision(DecisionResponse decision, String traceparent) {
-        UUID eventId = UUID.randomUUID();
-        String safeTraceparent = (traceparent != null && !traceparent.isBlank())
-                ? traceparent.trim()
-                : "00-00000000000000000000000000000001-0000000000000001-01";
-        Map<String, String> ceHeaders = Map.of(
-                "ce_id", eventId.toString(),
-                "ce_specversion", SPEC_VERSION,
-                "ce_type", TOPIC,
-                "ce_source", CE_SOURCE,
-                "ce_time", decision.evaluatedAt().toString(),
-                "ce_subject", decision.decisionId().toString(),
-                "traceparent", safeTraceparent,
-                "correlationid", decision.correlationId(),
-                "dataclass", DATA_CLASSIFICATION,
-                "tenant_id", decision.tenantId());
+    public DecisionLoggedEvent(
+            Map<String, String> headers, UUID eventId, String eventType, int eventVersion, String specVersion,
+            Instant occurredAt, String source, UUID subject, String tenantId, String correlationId,
+            String dataClassification, DecisionPayload payload) {
+        this(headers, eventId, eventType, eventVersion, specVersion, occurredAt, source,
+                subject, tenantId, correlationId, dataClassification, payload, null);
+    }
+
+    public static DecisionLoggedEvent fromDecision(DecisionResponse d, String traceparent) {
+        UUID eventId = DeterministicEventId.forDecisionLogged(d.tenantId(), d.decisionId());
+        String safeTp = resolveTraceparent(traceparent);
+        String mandateId = d.grantId() != null ? "mnd-" + d.grantId().toString().substring(0, 8) : "none";
+        Map<String, String> ceHeaders = Map.ofEntries(
+                Map.entry("ce_id", eventId.toString()), Map.entry("ce_specversion", SPEC_VERSION),
+                Map.entry("ce_type", TOPIC), Map.entry("ce_source", CE_SOURCE),
+                Map.entry("ce_time", d.evaluatedAt().toString()), Map.entry("ce_subject", d.decisionId().toString()),
+                Map.entry("traceparent", safeTp), Map.entry("correlationid", d.correlationId()),
+                Map.entry("mandateid", mandateId), Map.entry("dataclass", DATA_CLASSIFICATION),
+                Map.entry("tenant_id", d.tenantId()));
         DecisionPayload body = new DecisionPayload(
-                decision.decisionId(),
-                decision.tenantId(),
-                decision.driverRef(),
-                decision.hubId(),
-                decision.purposeCode(),
-                decision.requestedDataCategories(),
-                decision.outcome(),
-                decision.reasonCode(),
-                decision.reasonDetail(),
-                decision.ttlSeconds(),
-                decision.failClosed(),
-                decision.grantId(),
-                decision.safeguardId(),
-                decision.policyVersion(),
-                decision.evaluatedAt(),
-                decision.expiresAt());
-        return new DecisionLoggedEvent(
-                ceHeaders,
-                eventId,
-                "DecisionLogged",
-                1,
-                SPEC_VERSION,
-                decision.evaluatedAt(),
-                CE_SOURCE,
-                decision.decisionId(),
-                decision.tenantId(),
-                decision.correlationId(),
-                DATA_CLASSIFICATION,
-                body);
+                d.decisionId(), d.tenantId(), d.driverRef(), d.hubId(), d.purposeCode(),
+                d.requestedDataCategories(), d.outcome(), d.reasonCode(), d.reasonDetail(), d.ttlSeconds(),
+                d.failClosed(), d.grantId(), d.safeguardId(), d.policyVersion(), d.evaluatedAt(), d.expiresAt());
+        return new DecisionLoggedEvent(ceHeaders, eventId, "DecisionLogged", 1, SPEC_VERSION, d.evaluatedAt(),
+                CE_SOURCE, d.decisionId(), d.tenantId(), d.correlationId(), DATA_CLASSIFICATION, body, null);
+    }
+
+    private static String resolveTraceparent(String traceparent) {
+        if (traceparent != null && !traceparent.isBlank() && !traceparent.contains(ZERO_TRACE_ID)) {
+            return traceparent.trim();
+        }
+        byte[] trace = new byte[16], span = new byte[8];
+        TRACE_RNG.nextBytes(trace); TRACE_RNG.nextBytes(span);
+        trace[0] = (byte) (trace[0] | 0x01); span[0] = (byte) (span[0] | 0x01);
+        return "00-" + java.util.HexFormat.of().formatHex(trace) + "-" + java.util.HexFormat.of().formatHex(span)
+                + "-01";
     }
 
     /**

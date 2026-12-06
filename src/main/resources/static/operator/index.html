@@ -14,6 +14,8 @@
     button:disabled { opacity: 0.5; cursor: not-allowed; }
     .badges { display: flex; gap: 0.6rem; flex-wrap: wrap; margin-top: 0.75rem; }
     .badge { padding: 0.3rem 0.65rem; border-radius: 999px; background: #064e3b; color: #6ee7b7; font-size: 0.85rem; font-weight: 600; }
+    .table-scroll { overflow-x: auto; max-width: 100%; margin-top: 0.85rem; }
+    .break-all { word-break: break-all; }
     pre { background: #020617; border: 1px solid #334155; padding: 0.85rem; border-radius: 8px; overflow-x: auto; font-size: 0.82rem; }
   </style>
 </head>
@@ -82,15 +84,28 @@
     <pre id="evj2Output" data-testid="evj2-output"></pre>
   </section>
 
+  <section class="card" id="evj3Section" data-testid="evj3-section">
+    <h2>4. EV-J3 Transactional Outbox &amp; Broker Resilience</h2>
+    <label for="evj3DriverRef">Driver Reference (EV-J3)</label>
+    <input id="evj3DriverRef" name="evj3DriverRef" data-testid="evj3-driver-ref" type="text" placeholder="drv_evj3_..." />
+    <label for="evj3PurposeCode">Purpose Code (EV-J3)</label>
+    <input id="evj3PurposeCode" name="evj3PurposeCode" data-testid="evj3-purpose-code" type="text" value="CHARGING-AUTHORISATION" />
+    <div class="badges"><button id="evj3StageRevokeBtn" data-testid="evj3-stage-revoke-btn" type="button" disabled>Stage Grants, Revoke &amp; Dispatch</button><button id="evj3EvalTwiceBtn" data-testid="evj3-eval-twice-btn" type="button" disabled>Evaluate PDP Twice</button><button id="evj3PauseRelayBtn" data-testid="evj3-pause-relay-btn" type="button" disabled>Pause Relays</button><button id="evj3FlushOneBtn" data-testid="evj3-flush-one-btn" type="button" disabled>Flush 1 Event</button><button id="evj3FlushRelayBtn" data-testid="evj3-flush-relay-btn" type="button" disabled>Flush All</button><button id="evj3RestartRelayBtn" data-testid="evj3-restart-relay-btn" type="button" disabled>Restart Relays</button><button id="evj3ResumeRelayBtn" data-testid="evj3-resume-relay-btn" type="button" disabled>Resume Relays</button><button id="evj3RefreshBtn" data-testid="evj3-refresh-outbox-btn" type="button" disabled>Refresh Outbox</button></div>
+    <div id="evj3OutcomeBadges" class="badges" style="display:none;"><span class="badge" id="evj3PostHubjectBadge" data-testid="evj3-post-hubject" style="display:none;"></span><span class="badge" id="evj3PostGireveBadge" data-testid="evj3-post-gireve" style="display:none;"></span><span class="badge" id="evj3RevokeBadge" data-testid="evj3-revoke-outcome" style="display:none;"></span></div>
+    <div class="badges"><span class="badge">Reg: <span id="evj3RegistryRelayState" data-testid="evj3-registry-relay-state">UNKNOWN</span> (unpub=<span id="evj3RegUnpubCount" data-testid="evj3-registry-unpublished-count">0</span>, pub=<span id="evj3RegPubCount" data-testid="evj3-registry-published-count">0</span>)</span><span class="badge">Dec: <span id="evj3DecisionRelayState" data-testid="evj3-decision-relay-state">UNKNOWN</span> (unpub=<span id="evj3DecUnpubCount" data-testid="evj3-decision-unpublished-count">0</span>, pub=<span id="evj3DecPubCount" data-testid="evj3-decision-published-count">0</span>)</span><span class="badge">Unpublished: <span id="evj3UnpubTotalCount" data-testid="evj3-unpublished-count">0</span></span></div>
+    <div class="table-scroll" style="overflow-x:auto;"><table style="width:100%; border-collapse:collapse; font-size:0.82rem;"><thead><tr><th align="left">Service</th><th align="left">Seq</th><th align="left">Topic</th><th align="left">Status</th><th align="left">Event ID</th><th align="left">Offset</th><th align="left">Error</th></tr></thead><tbody id="evj3OutboxRows" data-testid="evj3-outbox-rows"></tbody></table></div>
+    <pre id="evj3Output" data-testid="evj3-outbox-output"></pre>
+  </section>
+
   <script>
     let bearerToken = null;
     let activeTenant = "tr-evpnc-emsp-01";
-    let evj2State = {
-      driverRef: "",
-      purposeCode: "CHARGING-AUTHORISATION",
-      hubjectGrantId: null,
-      gireveGrantId: null
-    };
+    let evj2State = { driverRef: "", purposeCode: "CHARGING-AUTHORISATION", hubjectGrantId: null, gireveGrantId: null };
+    let evj3State = { driverRef: "", purposeCode: "CHARGING-AUTHORISATION", grantIds: [] };
+    let evj3PollTimer = null;
+    const evj3Buttons = ["evj3StageRevokeBtn", "evj3EvalTwiceBtn", "evj3PauseRelayBtn", "evj3FlushOneBtn",
+      "evj3FlushRelayBtn", "evj3RestartRelayBtn", "evj3ResumeRelayBtn", "evj3RefreshBtn"];
+    function setEvj3ButtonsDisabled(d) { for (const id of evj3Buttons) { document.getElementById(id).disabled = d; } }
 
     async function loadOidc() {
       try {
@@ -122,6 +137,7 @@
         document.getElementById("evj2GrantBtn").disabled = true;
         document.getElementById("evj2RevokeBtn").disabled = true;
         document.getElementById("evj2RetryBtn").disabled = true;
+        setEvj3ButtonsDisabled(true);
         return;
       }
       const data = await res.json();
@@ -129,6 +145,7 @@
       document.getElementById("authState").textContent = "Authenticated — Bearer JWT active (" + data.scope + ")";
       document.getElementById("runP0Btn").disabled = false;
       document.getElementById("evj2GrantBtn").disabled = false;
+      setEvj3ButtonsDisabled(false);
     });
 
     async function authedJson(url, method, payload, extraHeaders = {}) {
@@ -142,7 +159,8 @@
         headers,
         body: payload !== undefined ? JSON.stringify(payload) : undefined
       });
-      const json = await res.json();
+      const rawText = await res.text();
+      const json = rawText ? JSON.parse(rawText) : {};
       if (!res.ok) {
         throw new Error(url + " -> " + res.status + " " + JSON.stringify(json));
       }
@@ -464,6 +482,71 @@
         output.textContent = "ERROR: " + err.message;
       }
     });
+
+    const showEvj3Badge = (id, text) => { const el = document.getElementById(id); el.textContent = text; el.style.display = "inline-block"; document.getElementById("evj3OutcomeBadges").style.display = "flex"; };
+    const renderEvj3Rows = (events) => {
+      const tbody = document.getElementById("evj3OutboxRows"); tbody.replaceChildren();
+      for (const e of events) {
+        const tr = document.createElement("tr"); tr.setAttribute("data-testid", "evj3-outbox-row-" + (e.eventId || e.outboxId || ""));
+        const off = (e.kafkaPartition != null && e.kafkaOffset != null) ? ("p" + e.kafkaPartition + ":" + e.kafkaOffset) : "—";
+        for (const [tid, text, brk] of [["evj3-row-service", e.producerService || "", 0], ["evj3-row-seq", String(e.sequenceNo ?? ""), 0], ["evj3-row-topic", e.topic || "", 0], ["evj3-row-status", e.status || "", 0], ["evj3-row-event-id", e.eventId || "", 1], ["evj3-row-offset", off, 0], ["evj3-row-error", e.lastError || "—", 1]]) {
+          const td = document.createElement("td"); td.setAttribute("data-testid", tid); if (brk) { td.className = "break-all"; } td.textContent = text; tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+    };
+    async function refreshEvj3Outbox() {
+      if (evj3PollTimer) { clearTimeout(evj3PollTimer); evj3PollTimer = null; }
+      const drv = document.getElementById("evj3DriverRef").value.trim() || evj3State.driverRef || "", sq = drv ? ("?driverRef=" + encodeURIComponent(drv)) : "", eq = drv ? (sq + "&limit=50") : "?limit=50";
+      const [regSt, decSt, regEv, decEv] = await Promise.all([authedJson("/v1/operator/outbox/status" + sq, "GET"), authedJson("/v1/outbox/status" + sq, "GET"), authedJson("/v1/operator/outbox/events" + eq, "GET"), authedJson("/v1/outbox/events" + eq, "GET")]);
+      const regUnpub = Number(regSt.unpublishedCount ?? 0), decUnpub = Number(decSt.unpublishedCount ?? 0), unpublishedCount = regUnpub + decUnpub;
+      [["evj3RegistryRelayState", regSt.relayState || "UNKNOWN"], ["evj3DecisionRelayState", decSt.relayState || "UNKNOWN"], ["evj3RegUnpubCount", regUnpub], ["evj3RegPubCount", regSt.publishedCount ?? 0], ["evj3DecUnpubCount", decUnpub], ["evj3DecPubCount", decSt.publishedCount ?? 0], ["evj3UnpubTotalCount", unpublishedCount]].forEach(([id, v]) => { document.getElementById(id).textContent = String(v); });
+      const merged = [].concat(Array.isArray(regEv) ? regEv : [], Array.isArray(decEv) ? decEv : []).sort((a, b) => Number(a.sequenceNo ?? 0) - Number(b.sequenceNo ?? 0));
+      renderEvj3Rows(merged);
+      const summary = { grantIds: evj3State.grantIds, registryStatus: regSt, decisionStatus: decSt, unpublishedCount, publishedCount: Number(regSt.publishedCount ?? 0) + Number(decSt.publishedCount ?? 0), eventIds: merged.map((e) => e.eventId) };
+      document.getElementById("evj3Output").textContent = JSON.stringify(summary, null, 2);
+      if (unpublishedCount > 0 && String(regSt.relayState) === "RUNNING" && String(decSt.relayState) === "RUNNING") { evj3PollTimer = setTimeout(() => { refreshEvj3Outbox().catch(() => {}); }, 600); }
+      return summary;
+    }
+    const evj3Run = (fn) => async () => { try { await fn(); } catch (err) { document.getElementById("evj3Output").textContent = "ERROR: " + err.message; } };
+    const evj3Eval = (driverRef, hubId, purposeCode, correlationId) => authedJson("/v1/decisions/evaluate", "POST", { driverRef, hubId, purposeCode, requestedDataCategories: ["EMAID_CONTRACT_REF"], correlationId });
+    const evj3Click = (id, fn) => document.getElementById(id).addEventListener("click", evj3Run(fn));
+    const hideEvj3Badges = () => {
+      ["evj3PostHubjectBadge", "evj3PostGireveBadge", "evj3RevokeBadge", "evj3OutcomeBadges"].forEach((id) => {
+        document.getElementById(id).style.display = "none";
+      });
+    };
+    evj3Click("evj3StageRevokeBtn", async () => {
+      hideEvj3Badges();
+      const dIn = document.getElementById("evj3DriverRef"), driverRef = dIn.value.trim() || ("drv_evj3_" + Date.now()); dIn.value = driverRef;
+      const purposeCode = document.getElementById("evj3PurposeCode").value.trim() || "CHARGING-AUTHORISATION", ts = Date.now(), ih = "Idempotency-" + "Key";
+      const base = { driverRef, purposeCode, dataCategories: ["EMAID_CONTRACT_REF", "EMAID"], collectionMethod: "IN_APP_EXPLICIT", source: "MOBILE_APP", language: "en", noticeVersion: "v1", noticeContentHash: "sha256-evj1" };
+      const gH = await authedJson("/v1/operator/grants", "POST", Object.assign({ hubId: "hubject" }, base), { [ih]: "evj3-h-" + ts });
+      const gG = await authedJson("/v1/operator/grants", "POST", Object.assign({ hubId: "gireve" }, base), { [ih]: "evj3-g-" + ts });
+      evj3State = { driverRef, purposeCode, grantIds: [gH.grantId, gG.grantId] };
+      const t0 = performance.now(), corrId = "corr-evj3-revoke-" + ts, rev = { reasonCode: "USER_WITHDREW_CONSENT", initiatedBy: "DATA_SUBJECT", reasonDetail: "EV-J3 revoke" };
+      await authedJson("/v1/operator/grants/" + gH.grantId + "/revoke", "POST", rev, { "X-Correlation-Id": corrId, [ih]: "evj3-rh-" + ts });
+      await authedJson("/v1/operator/grants/" + gG.grantId + "/revoke", "POST", rev, { "X-Correlation-Id": corrId, [ih]: "evj3-rg-" + ts });
+      const [postH, postG] = await Promise.all([evj3Eval(driverRef, "hubject", purposeCode, corrId), evj3Eval(driverRef, "gireve", purposeCode, corrId)]);
+      const elapsedMs = Math.max(1, Math.round(performance.now() - t0));
+      try { await authedJson("/v1/operator/propagation/dispatch", "POST", {}, { "X-Correlation-Id": corrId }); } catch (e) { console.warn("dispatch warn:", e); }
+      await refreshEvj3Outbox();
+      showEvj3Badge("evj3PostHubjectBadge", "POST hubject: " + postH.outcome + " (" + postH.reasonCode + ")");
+      showEvj3Badge("evj3PostGireveBadge", "POST gireve: " + postG.outcome + " (" + postG.reasonCode + ")");
+      showEvj3Badge("evj3RevokeBadge", "POST-REVOKE: " + postH.outcome + " (" + postH.reasonCode + ") in " + elapsedMs + " ms");
+    });
+    evj3Click("evj3EvalTwiceBtn", async () => {
+      const dIn = document.getElementById("evj3DriverRef"), driverRef = dIn.value.trim() || ("drv_evj3_s3_" + Date.now()); dIn.value = driverRef;
+      const purposeCode = document.getElementById("evj3PurposeCode").value.trim() || "CHARGING-AUTHORISATION", ts = Date.now();
+      if (evj3State.driverRef !== driverRef) { evj3State = { driverRef, purposeCode, grantIds: [] }; }
+      for (const [idx, hub] of [[1, "hubject"], [2, "gireve"]]) { await evj3Eval(driverRef, hub, purposeCode, "corr-evj3-eval" + idx + "-" + ts); }
+      await refreshEvj3Outbox();
+    });
+    const evj3Relay = (a, p) => async () => { await Promise.all([authedJson("/v1/operator/outbox/relay/" + a, "POST", p), authedJson("/v1/outbox/relay/" + a, "POST", p)]); await refreshEvj3Outbox(); };
+    evj3Click("evj3PauseRelayBtn", evj3Relay("pause", {})); evj3Click("evj3ResumeRelayBtn", evj3Relay("resume", {}));
+    evj3Click("evj3FlushRelayBtn", evj3Relay("flush", {})); evj3Click("evj3RestartRelayBtn", evj3Relay("restart", { flushImmediately: true }));
+    evj3Click("evj3FlushOneBtn", async () => { await authedJson("/v1/operator/outbox/relay/flush", "POST", { maxEvents: 1 }); await refreshEvj3Outbox(); });
+    evj3Click("evj3RefreshBtn", refreshEvj3Outbox);
 
     loadOidc();
   </script>

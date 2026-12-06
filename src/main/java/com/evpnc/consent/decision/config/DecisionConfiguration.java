@@ -2,18 +2,28 @@ package com.evpnc.consent.decision.config;
 
 import com.evpnc.consent.decision.audit.AsyncDecisionAuditSink;
 import com.evpnc.consent.decision.cache.BoundedDecisionCache;
+import com.evpnc.consent.decision.model.DecisionLoggedEvent;
+import com.evpnc.consent.decision.outbox.InMemoryOutboxRepository;
+import com.evpnc.consent.decision.outbox.KafkaOutboxPublisher;
+import com.evpnc.consent.decision.outbox.OutboxPublisher;
+import com.evpnc.consent.decision.outbox.OutboxRelayService;
+import com.evpnc.consent.decision.outbox.OutboxRepository;
+import com.evpnc.consent.decision.outbox.PostgresOutboxRepository;
 import com.evpnc.consent.decision.persistence.PostgresRedisConsentStore;
 import com.evpnc.consent.decision.projection.ConsentReadModelStore;
 import com.evpnc.consent.decision.service.ConsentDecisionService;
 import java.time.Clock;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Optional;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import tools.jackson.databind.ObjectMapper;
 
 /**
- * Spring configuration wiring the fail-closed PDP, bounded TTL/LRU cache, and async audit sink.
+ * Spring configuration wiring the fail-closed PDP, cache, transactional outbox, and relay.
  */
 @Configuration
 public class DecisionConfiguration {
@@ -35,10 +45,53 @@ public class DecisionConfiguration {
         return new ConsentReadModelStore(cache);
     }
 
-    @Bean(destroyMethod = "close")
-    public AsyncDecisionAuditSink asyncDecisionAuditSink(
-            @Value("${evpnc.decision.audit.max-buffered-events:10000}") int maxBufferedEvents) {
-        return new AsyncDecisionAuditSink(maxBufferedEvents);
+    @Bean(destroyMethod = "close") public OutboxRepository outboxRepository(
+            @Value("${evpnc.storage.database-url:}") String url,
+            @Value("${evpnc.storage.database-user:}") String user,
+            @Value("${evpnc.storage.database-password:}") String pass,
+            @Value("${evpnc.storage.database-required:false}") boolean required) {
+        if (url == null || url.isBlank()) {
+            if (required) { throw new IllegalStateException("DATABASE_URL required"); }
+            return new InMemoryOutboxRepository();
+        }
+        PostgresOutboxRepository repo = new PostgresOutboxRepository(url, user, pass);
+        repo.initializeSchema();
+        return repo;
+    }
+
+    @Bean(destroyMethod = "close") public AsyncDecisionAuditSink asyncDecisionAuditSink(
+            @Value("${evpnc.decision.audit.max-buffered-events:10000}") int maxBuffered,
+            @Value("${evpnc.decision.audit.sync-outbox:false}") boolean syncOutbox,
+            @Value("${evpnc.kafka.topics.decision-logged:" + DecisionLoggedEvent.TOPIC + "}") String topic,
+            @Value("${evpnc.outbox.max-attempts:0}") int maxAttempts,
+            OutboxRepository repo, ObjectProvider<ObjectMapper> mapper) {
+        return new AsyncDecisionAuditSink(maxBuffered, repo,
+                mapper.getIfAvailable(ObjectMapper::new), syncOutbox, topic, maxAttempts);
+    }
+
+    @Bean(destroyMethod = "close") public OutboxPublisher outboxPublisher(
+            @Value("${evpnc.kafka.bootstrap-servers:}") String bootstrap,
+            @Value("${evpnc.kafka.client-id:con-decision-outbox}") String clientId,
+            @Value("${evpnc.kafka.max-block-ms:800}") int mb, @Value("${evpnc.kafka.request-timeout-ms:700}") int rt,
+            @Value("${evpnc.kafka.delivery-timeout-ms:1000}") int dt,
+            @Value("${evpnc.kafka.socket-setup-timeout-ms:700}") int st, ObjectProvider<ObjectMapper> mapper) {
+        return new KafkaOutboxPublisher(bootstrap, clientId, mb, rt, dt, st,
+                mapper.getIfAvailable(ObjectMapper::new));
+    }
+
+    @Bean(destroyMethod = "close") public OutboxRelayService outboxRelayService(
+            OutboxRepository repo, OutboxPublisher publisher, Clock clock,
+            @Value("${evpnc.outbox.relay-producers:consent-decision}") String producersCsv,
+            @Value("${evpnc.outbox.relay-enabled:false}") boolean relayEnabled,
+            @Value("${evpnc.outbox.poll-interval-ms:500}") long pollMs,
+            @Value("${evpnc.outbox.batch-size:20}") int batchSize,
+            @Value("${evpnc.outbox.lease-seconds:10}") long leaseSec,
+            @Value("${evpnc.outbox.retry-delay-ms:500}") long retryMs,
+            @Value("${evpnc.outbox.max-retry-delay-ms:5000}") long maxRetryMs) {
+        List<String> p = Arrays.stream(producersCsv.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList();
+        return new OutboxRelayService(repo, publisher, clock,
+                p.isEmpty() ? List.of(OutboxRepository.PRODUCER_DECISION) : p,
+                relayEnabled, pollMs, batchSize, leaseSec, retryMs, maxRetryMs, null);
     }
 
     @Bean
