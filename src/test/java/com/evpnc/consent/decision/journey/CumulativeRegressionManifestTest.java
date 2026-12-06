@@ -1,0 +1,65 @@
+package com.evpnc.consent.decision.journey;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
+import java.util.List;
+import org.junit.jupiter.api.Test;
+
+/**
+ * Verifies cumulative MVP-2 regression manifest integrity, inherited MVP-1 journeys,
+ * and locked EV-J2-REVOKE evaluator checksums on CI runs.
+ */
+class CumulativeRegressionManifestTest {
+
+    @Test
+    void manifestAndLockedGraderAndInheritedJourneysArePresent()
+            throws IOException, NoSuchAlgorithmException {
+        Path manifest = Path.of("regression/MVP-2.manifest");
+        assertThat(Files.exists(manifest)).isTrue();
+        String body = Files.readString(manifest, StandardCharsets.UTF_8);
+
+        for (String required : List.of(
+                "EV-J1",
+                "CON-P0-PLAYWRIGHT",
+                "CON-P0-JAVA",
+                "EV-J2-REVOKE",
+                "DecisionApiIntegrationTest | PASS",
+                "OpenApiContractDriftTest | PASS",
+                "SecurityAndOriginUnitTest | PASS",
+                "ConP0JourneyTest | PASS",
+                "DecisionThroughputTest | PASS",
+                "PostgresRedisConsentStoreTest | PASS",
+                "ConsentDecisionServiceTest | PASS",
+                "OperatorRegistryProxyControllerTest | PASS",
+                "PartnerWebhookReceiverControllerTest | PASS")) {
+            assertThat(body).contains(required);
+        }
+        assertThat(body).doesNotContain("| FAIL").doesNotContain("| SKIP");
+
+        assertThat(Files.exists(Path.of("e2e/con-p0-journey.mjs"))).isTrue();
+        assertThat(Files.exists(Path.of("e2e/ev-j2-revoke.feature"))).isTrue();
+        assertThat(Files.exists(Path.of("e2e/ev-j2-revoke-journey.mjs"))).isTrue();
+
+        Path shaFile = Path.of(".eval.sha256");
+        assertThat(Files.exists(shaFile)).isTrue();
+        List<String> checksumLines = Files.readAllLines(shaFile, StandardCharsets.UTF_8).stream()
+                .filter(line -> !line.isBlank())
+                .toList();
+        assertThat(checksumLines).hasSize(2);
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        for (String entry : checksumLines) {
+            String[] parts = entry.trim().split("\\s+", 2);
+            assertThat(parts).hasSize(2);
+            byte[] bytes = Files.readAllBytes(Path.of(parts[1].trim()));
+            String actualHash = HexFormat.of().formatHex(digest.digest(bytes));
+            assertThat(actualHash).isEqualTo(parts[0].trim());
+        }
+    }
+}
