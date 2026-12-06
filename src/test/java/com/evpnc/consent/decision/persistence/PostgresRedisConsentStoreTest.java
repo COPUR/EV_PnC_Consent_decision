@@ -68,6 +68,20 @@ class PostgresRedisConsentStoreTest {
 
         store.saveSession(UUID.randomUUID(), "tr-evpnc-emsp-01", grantId, UUID.randomUUID(),
                 "drv-hydrated", "TR*EMS*C0001*1", 600L, "TRY", "CAPTURED", now);
+
+        // Revoking grant updates Postgres with hub_id + COALESCE(revoked_at) and clears findActiveGrant.
+        GrantProjection revoked = new GrantProjection(
+                grantId, "tr-evpnc-emsp-01", 3L, "drv-hydrated", "hubject",
+                Set.of("CHARGING_AUTHORISATION"), Set.of("EMAID_CONTRACT_REF"),
+                GrantStatus.REVOKED, safeguardId, now, now.plusSeconds(3600), now.plusSeconds(10),
+                now.plusSeconds(10));
+        store.saveGrant(new PostgresRedisConsentStore.GrantRecord(
+                revoked, "mnd-1", "TR*EMS*C0001*1", 1000L, "jws-revoked"));
+        assertThat(executedSql.getLast()).contains("hub_id = EXCLUDED.hub_id");
+        assertThat(executedSql.getLast()).contains("COALESCE(EXCLUDED.revoked_at, consent_grants.revoked_at)");
+        assertThat(store.findActiveGrant("tr-evpnc-emsp-01", "drv-hydrated", "hubject", "CHARGING_AUTHORISATION"))
+                .isEmpty();
+
         store.clearLocal();
         assertThat(store.findGrant(grantId)).isEmpty();
     }
@@ -98,6 +112,7 @@ class PostgresRedisConsentStoreTest {
                 UUID.randomUUID(), "tr-evpnc-emsp-01", UUID.randomUUID(), UUID.randomUUID(),
                 "d1", "TR*1", 100L, "TRY", "CAPTURED", now))
                 .isInstanceOf(IllegalStateException.class);
+        assertThat(readModel.findLatestGrant("tr-evpnc-emsp-01", "d1", "hubject", "P")).isEmpty();
     }
 
     private static Connection stubConnection(

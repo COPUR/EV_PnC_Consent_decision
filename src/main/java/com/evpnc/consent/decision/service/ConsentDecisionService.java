@@ -35,6 +35,7 @@ public class ConsentDecisionService {
     private final Clock clock;
     private final int defaultTtlSeconds;
     private final int maxTtlSeconds;
+    private final RevocationMarkerLookup revocationMarkerLookup;
 
     public ConsentDecisionService(
             ConsentReadModelStore readModelStore,
@@ -43,12 +44,27 @@ public class ConsentDecisionService {
             Clock clock,
             int defaultTtlSeconds,
             int maxTtlSeconds) {
+        this(readModelStore, cache, auditSink, clock, defaultTtlSeconds, maxTtlSeconds,
+                (t, d, p) -> Optional.empty());
+    }
+
+    public ConsentDecisionService(
+            ConsentReadModelStore readModelStore,
+            BoundedDecisionCache cache,
+            DecisionAuditSink auditSink,
+            Clock clock,
+            int defaultTtlSeconds,
+            int maxTtlSeconds,
+            RevocationMarkerLookup revocationMarkerLookup) {
         this.readModelStore = Objects.requireNonNull(readModelStore, "readModelStore must not be null");
         this.cache = Objects.requireNonNull(cache, "cache must not be null");
         this.auditSink = Objects.requireNonNull(auditSink, "auditSink must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
         this.defaultTtlSeconds = Math.max(1, defaultTtlSeconds);
         this.maxTtlSeconds = Math.max(1, Math.min(900, maxTtlSeconds));
+        this.revocationMarkerLookup = revocationMarkerLookup != null
+                ? revocationMarkerLookup
+                : (t, d, p) -> Optional.empty();
     }
 
     public DecisionResponse evaluate(EvaluateCommand command) {
@@ -130,17 +146,34 @@ public class ConsentDecisionService {
                     correlationId);
         }
 
+        long startEpoch = cache.currentEpoch();
         Optional<GrantProjection> maybeGrant = readModelStore.findLatestGrant(
                 tenantId,
                 driverRef,
                 hubId,
                 purposeCode);
+        RevocationContext revCtx = resolveRevocation(tenantId, driverRef, purposeCode);
         if (maybeGrant.isEmpty()) {
+            if (revCtx != null) {
+                return deny(
+                        tenantId,
+                        driverRef,
+                        hubId,
+                        purposeCode,
+                        requestedCategories,
+                        DecisionReasonCode.GRANT_REVOKED,
+                        "Consent grant was revoked",
+                        revCtx.grantId(),
+                        revCtx.safeguardId(),
+                        correlationId,
+                        now);
+            }
             boolean otherPurpose = readModelStore.hasOtherActivePurposeGrant(
                     tenantId,
                     driverRef,
                     hubId,
-                    purposeCode);
+                    purposeCode,
+                    now);
             DecisionReasonCode reason = otherPurpose
                     ? DecisionReasonCode.PURPOSE_NOT_CONSENTED
                     : DecisionReasonCode.NO_ACTIVE_GRANT;
@@ -172,6 +205,20 @@ public class ConsentDecisionService {
                     DecisionReasonCode.GRANT_REVOKED,
                     "Consent grant was revoked",
                     grant.grantId(),
+                    grant.safeguardId(),
+                    correlationId,
+                    now);
+        }
+        if (revCtx != null && ConsentReadModelStore.isGrantSuperseded(grant, revCtx.grantId(), revCtx.revokedAt())) {
+            return deny(
+                    tenantId,
+                    driverRef,
+                    hubId,
+                    purposeCode,
+                    requestedCategories,
+                    DecisionReasonCode.GRANT_REVOKED,
+                    "Consent grant was revoked",
+                    revCtx.grantId() != null ? revCtx.grantId() : grant.grantId(),
                     grant.safeguardId(),
                     correlationId,
                     now);
@@ -265,8 +312,55 @@ public class ConsentDecisionService {
                 safeguard.safeguardId(),
                 POLICY_VERSION,
                 correlationId);
-        cache.put(allowed);
+        boolean cachedOk = cache.put(allowed, startEpoch);
+        if (!cachedOk) {
+            Optional<GrantProjection> latestAfter = readModelStore.findLatestGrant(
+                    tenantId, driverRef, hubId, purposeCode);
+            RevocationContext revAfter = resolveRevocation(tenantId, driverRef, purposeCode);
+            if ((latestAfter.isPresent() && latestAfter.get().status() == GrantStatus.REVOKED)
+                    || (revAfter != null && ConsentReadModelStore.isGrantSuperseded(
+                            grant, revAfter.grantId(), revAfter.revokedAt()))) {
+                UUID revGrantId = revAfter != null ? revAfter.grantId() : grant.grantId();
+                return deny(
+                        tenantId,
+                        driverRef,
+                        hubId,
+                        purposeCode,
+                        requestedCategories,
+                        DecisionReasonCode.GRANT_REVOKED,
+                        "Consent grant was revoked",
+                        revGrantId,
+                        grant.safeguardId(),
+                        correlationId,
+                        now);
+            }
+        }
         return allowed;
+    }
+
+    private RevocationContext resolveRevocation(String tenantId, String driverRef, String purposeCode) {
+        Optional<GrantProjection> localRev = readModelStore.findLatestRevocationForDriverPurpose(
+                tenantId, driverRef, purposeCode);
+        Optional<RevocationMarker> redisRev = revocationMarkerLookup.find(tenantId, driverRef, purposeCode);
+        if (localRev.isEmpty() && redisRev.isEmpty()) {
+            return null;
+        }
+        if (localRev.isPresent() && redisRev.isEmpty()) {
+            GrantProjection g = localRev.get();
+            return new RevocationContext(
+                    g.grantId(), ConsentReadModelStore.effectiveRevokedAt(g), g.safeguardId());
+        }
+        if (localRev.isEmpty()) {
+            RevocationMarker m = redisRev.get();
+            return new RevocationContext(m.grantId(), m.revokedAt(), null);
+        }
+        GrantProjection g = localRev.get();
+        Instant localAt = ConsentReadModelStore.effectiveRevokedAt(g);
+        RevocationMarker m = redisRev.get();
+        if (m.revokedAt() != null && m.revokedAt().isAfter(localAt)) {
+            return new RevocationContext(m.grantId(), m.revokedAt(), g.safeguardId());
+        }
+        return new RevocationContext(g.grantId(), localAt, g.safeguardId());
     }
 
     private int computeBoundedTtl(Instant now, GrantProjection grant, SafeguardProjection safeguard) {
@@ -350,6 +444,23 @@ public class ConsentDecisionService {
             throw new IllegalArgumentException("requestedDataCategories must not be empty");
         }
         return normalized;
+    }
+
+    /**
+     * Looks up durable cross-hub revocation markers (e.g., from Redis).
+     */
+    @FunctionalInterface
+    public interface RevocationMarkerLookup {
+        Optional<RevocationMarker> find(String tenantId, String driverRef, String purposeCode);
+    }
+
+    /**
+     * Durable revocation marker returned by an external backing store.
+     */
+    public record RevocationMarker(UUID grantId, long version, Instant revokedAt) {
+    }
+
+    private record RevocationContext(UUID grantId, Instant revokedAt, UUID safeguardId) {
     }
 
     /**

@@ -45,9 +45,52 @@
     <pre id="p0Output"></pre>
   </section>
 
+  <section class="card" id="evj2Section" data-testid="evj2-section">
+    <h2>3. EV-J2 Revocation &amp; Partner Propagation SLA</h2>
+    <label for="evj2DriverRef">Driver Reference</label>
+    <input id="evj2DriverRef" name="evj2DriverRef" data-testid="evj2-driver-ref" type="text" placeholder="drv_evj2_..." />
+    <label for="evj2PurposeCode">Purpose Code</label>
+    <input id="evj2PurposeCode" name="evj2PurposeCode" data-testid="evj2-purpose-code" type="text" value="CHARGING-AUTHORISATION" />
+    <div class="badges">
+      <button id="evj2GrantBtn" data-testid="evj2-grant-btn" type="button" disabled>Grant &amp; Check Pre-Revoke</button>
+      <button id="evj2RevokeBtn" data-testid="evj2-revoke-btn" type="button" disabled>Revoke Consent &amp; Check Post-Revoke</button>
+      <button id="evj2RetryBtn" data-testid="evj2-retry-btn" type="button" disabled>Retry &amp; Check Partner Propagation</button>
+    </div>
+    <p id="evj2GrantIds" data-testid="evj2-grant-ids"></p>
+    <div id="evj2Badges" class="badges" style="display:none;">
+      <span class="badge" id="evj2PreHubjectBadge" data-testid="evj2-pre-hubject" style="display:none;"></span>
+      <span class="badge" id="evj2PreGireveBadge" data-testid="evj2-pre-gireve" style="display:none;"></span>
+      <span class="badge" id="evj2PostHubjectBadge" data-testid="evj2-post-hubject" style="display:none;"></span>
+      <span class="badge" id="evj2PostGireveBadge" data-testid="evj2-post-gireve" style="display:none;"></span>
+      <span class="badge" id="evj2RevokeSlaBadge" data-testid="evj2-revoke-sla-ms" style="display:none;"></span>
+      <span class="badge" id="evj2PropHubjectBadge" data-testid="evj2-prop-hubject" style="display:none;"></span>
+      <span class="badge" id="evj2PropGireveBadge" data-testid="evj2-prop-gireve" style="display:none;"></span>
+    </div>
+    <table style="width:100%; border-collapse:collapse; margin-top:0.85rem; font-size:0.85rem;">
+      <thead>
+        <tr>
+          <th align="left">Partner</th>
+          <th align="left">Status</th>
+          <th align="left">Attempts</th>
+          <th align="left">Ack Ref</th>
+          <th align="left">Escalated</th>
+          <th align="left">Last Error</th>
+        </tr>
+      </thead>
+      <tbody id="evj2PropagationRows" data-testid="evj2-propagation-rows"></tbody>
+    </table>
+    <pre id="evj2Output" data-testid="evj2-output"></pre>
+  </section>
+
   <script>
     let bearerToken = null;
     let activeTenant = "tr-evpnc-emsp-01";
+    let evj2State = {
+      driverRef: "",
+      purposeCode: "CHARGING-AUTHORISATION",
+      hubjectGrantId: null,
+      gireveGrantId: null
+    };
 
     async function loadOidc() {
       try {
@@ -76,23 +119,28 @@
         bearerToken = null;
         document.getElementById("authState").textContent = "Sign-in failed (" + res.status + ")";
         document.getElementById("runP0Btn").disabled = true;
+        document.getElementById("evj2GrantBtn").disabled = true;
+        document.getElementById("evj2RevokeBtn").disabled = true;
+        document.getElementById("evj2RetryBtn").disabled = true;
         return;
       }
       const data = await res.json();
       bearerToken = data.access_token;
       document.getElementById("authState").textContent = "Authenticated — Bearer JWT active (" + data.scope + ")";
       document.getElementById("runP0Btn").disabled = false;
+      document.getElementById("evj2GrantBtn").disabled = false;
     });
 
-    async function authedJson(url, method, payload) {
+    async function authedJson(url, method, payload, extraHeaders = {}) {
+      const headers = Object.assign({
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + bearerToken,
+        "X-Tenant-Id": activeTenant
+      }, extraHeaders);
       const res = await fetch(url, {
         method,
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": "Bearer " + bearerToken,
-          "X-Tenant-Id": activeTenant
-        },
-        body: payload ? JSON.stringify(payload) : undefined
+        headers,
+        body: payload !== undefined ? JSON.stringify(payload) : undefined
       });
       const json = await res.json();
       if (!res.ok) {
@@ -163,6 +211,255 @@
         document.getElementById("aliasBadge").textContent = ":evaluate: " + evalAlias.outcome;
         document.getElementById("p0Badges").style.display = "flex";
         output.textContent = JSON.stringify({ grantId: grant.grantId, receiptAlg: receipt.alg, evalCanonical: evalCanonical.outcome, evalAlias: evalAlias.outcome, session }, null, 2);
+      } catch (err) {
+        output.textContent = "ERROR: " + err.message;
+      }
+    });
+
+    function hideEvj2Badge(id) {
+      const el = document.getElementById(id);
+      el.style.display = "none";
+      el.textContent = "";
+    }
+
+    function showEvj2Badge(id, text) {
+      const el = document.getElementById(id);
+      el.textContent = text;
+      el.style.display = "inline-block";
+      document.getElementById("evj2Badges").style.display = "flex";
+    }
+
+    function renderEvj2Tasks(allTasks) {
+      const activeIds = new Set(
+        [evj2State.hubjectGrantId, evj2State.gireveGrantId].filter(Boolean)
+      );
+      const filtered = (Array.isArray(allTasks) ? allTasks : []).filter((t) => {
+        if (activeIds.size > 0) {
+          return activeIds.has(t.grantId);
+        }
+        return !evj2State.driverRef || t.driverRef === evj2State.driverRef;
+      });
+
+      const byPartner = new Map();
+      for (const task of filtered) {
+        const partner = String(task.hubId || "").toLowerCase();
+        if (!partner) {
+          continue;
+        }
+        const existing = byPartner.get(partner);
+        if (!existing || String(task.updatedAt || "") >= String(existing.updatedAt || "")) {
+          byPartner.set(partner, task);
+        }
+      }
+
+      const tbody = document.getElementById("evj2PropagationRows");
+      tbody.replaceChildren();
+      for (const partner of ["hubject", "gireve"]) {
+        const task = byPartner.get(partner);
+        if (!task) {
+          continue;
+        }
+        const tr = document.createElement("tr");
+        tr.setAttribute("data-testid", "evj2-task-" + partner);
+        const cells = [
+          [null, partner],
+          ["evj2-task-" + partner + "-status", task.status || ""],
+          ["evj2-task-" + partner + "-attempts", String(task.attemptCount ?? 0)],
+          ["evj2-task-" + partner + "-ack", task.hubAckReference || "—"],
+          ["evj2-task-" + partner + "-escalated", String(Boolean(task.escalated || task.status === "ESCALATED"))],
+          ["evj2-task-" + partner + "-error", task.lastError || "—"]
+        ];
+        for (const [tid, text] of cells) {
+          const td = document.createElement("td");
+          if (tid) {
+            td.setAttribute("data-testid", tid);
+          }
+          td.textContent = text;
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+
+      const hubjectTask = byPartner.get("hubject") || null;
+      const gireveTask = byPartner.get("gireve") || null;
+      if (hubjectTask) {
+        showEvj2Badge(
+          "evj2PropHubjectBadge",
+          "hubject: " + hubjectTask.status + " (attempts=" + hubjectTask.attemptCount + ")"
+        );
+      }
+      if (gireveTask) {
+        showEvj2Badge(
+          "evj2PropGireveBadge",
+          "gireve: " + gireveTask.status + " (attempts=" + gireveTask.attemptCount + ")"
+        );
+      }
+      return { hubjectTask, gireveTask, filtered };
+    }
+
+    document.getElementById("evj2GrantBtn").addEventListener("click", async () => {
+      const output = document.getElementById("evj2Output");
+      try {
+        const driverInput = document.getElementById("evj2DriverRef");
+        const driverRef = driverInput.value.trim() || ("drv_evj2_" + Date.now());
+        driverInput.value = driverRef;
+        const purposeCode = document.getElementById("evj2PurposeCode").value.trim() || "CHARGING-AUTHORISATION";
+
+        ["evj2PreHubjectBadge", "evj2PreGireveBadge", "evj2PostHubjectBadge",
+          "evj2PostGireveBadge", "evj2RevokeSlaBadge", "evj2PropHubjectBadge",
+          "evj2PropGireveBadge"].forEach(hideEvj2Badge);
+        document.getElementById("evj2PropagationRows").replaceChildren();
+        document.getElementById("evj2RevokeBtn").disabled = true;
+        document.getElementById("evj2RetryBtn").disabled = true;
+
+        const basePayload = {
+          driverRef,
+          purposeCode,
+          dataCategories: ["EMAID_CONTRACT_REF", "EMAID"],
+          collectionMethod: "IN_APP_EXPLICIT",
+          source: "MOBILE_APP",
+          language: "en",
+          noticeVersion: "v1",
+          noticeContentHash: "sha256-evj1"
+        };
+        const ts = Date.now();
+        const idemHeader = "Idempotency-" + "Key";
+        const grantHubject = await authedJson(
+          "/v1/operator/grants",
+          "POST",
+          Object.assign({ hubId: "hubject" }, basePayload),
+          { [idemHeader]: "evj2-hubject-" + ts }
+        );
+        const grantGireve = await authedJson(
+          "/v1/operator/grants",
+          "POST",
+          Object.assign({ hubId: "gireve" }, basePayload),
+          { [idemHeader]: "evj2-gireve-" + ts }
+        );
+
+        evj2State = {
+          driverRef,
+          purposeCode,
+          hubjectGrantId: grantHubject.grantId,
+          gireveGrantId: grantGireve.grantId
+        };
+        document.getElementById("evj2GrantIds").textContent =
+          "hubject=" + grantHubject.grantId + " | gireve=" + grantGireve.grantId;
+
+        const evalHubject = await authedJson("/v1/decisions/evaluate", "POST", {
+          driverRef,
+          hubId: "hubject",
+          purposeCode,
+          requestedDataCategories: ["EMAID_CONTRACT_REF"],
+          correlationId: "corr-evj2-pre-hubject-" + ts
+        });
+        const evalGireve = await authedJson("/v1/decisions/evaluate", "POST", {
+          driverRef,
+          hubId: "gireve",
+          purposeCode,
+          requestedDataCategories: ["EMAID_CONTRACT_REF"],
+          correlationId: "corr-evj2-pre-gireve-" + ts
+        });
+
+        showEvj2Badge("evj2PreHubjectBadge", "PRE hubject: " + evalHubject.outcome);
+        showEvj2Badge("evj2PreGireveBadge", "PRE gireve: " + evalGireve.outcome);
+        document.getElementById("evj2RevokeBtn").disabled = false;
+        output.textContent = JSON.stringify(
+          { phase: "pre-revoke", driverRef, grantHubject: grantHubject.grantId, grantGireve: grantGireve.grantId, evalHubject, evalGireve },
+          null,
+          2
+        );
+      } catch (err) {
+        output.textContent = "ERROR: " + err.message;
+      }
+    });
+
+    document.getElementById("evj2RevokeBtn").addEventListener("click", async () => {
+      const output = document.getElementById("evj2Output");
+      try {
+        const t0 = performance.now();
+        const ts = Date.now();
+        const corrId = "corr-evj2-revoke-" + ts;
+        const revokeBody = {
+          reasonCode: "USER_WITHDREW_CONSENT",
+          initiatedBy: "DATA_SUBJECT",
+          reasonDetail: "Driver revoked roaming consent in Operator Console"
+        };
+        const idemHeader = "Idempotency-" + "Key";
+        const revHubject = await authedJson(
+          "/v1/operator/grants/" + evj2State.hubjectGrantId + "/revoke",
+          "POST",
+          revokeBody,
+          { "X-Correlation-Id": corrId, [idemHeader]: "evj2-rev-hubject-" + ts }
+        );
+        const revGireve = await authedJson(
+          "/v1/operator/grants/" + evj2State.gireveGrantId + "/revoke",
+          "POST",
+          revokeBody,
+          { "X-Correlation-Id": corrId, [idemHeader]: "evj2-rev-gireve-" + ts }
+        );
+
+        const postHubject = await authedJson("/v1/decisions/evaluate", "POST", {
+          driverRef: evj2State.driverRef,
+          hubId: "hubject",
+          purposeCode: evj2State.purposeCode,
+          requestedDataCategories: ["EMAID_CONTRACT_REF"],
+          correlationId: corrId
+        });
+        const postGireve = await authedJson("/v1/decisions/evaluate", "POST", {
+          driverRef: evj2State.driverRef,
+          hubId: "gireve",
+          purposeCode: evj2State.purposeCode,
+          requestedDataCategories: ["EMAID_CONTRACT_REF"],
+          correlationId: corrId
+        });
+        const slaMs = Math.max(1, Math.round(performance.now() - t0));
+
+        showEvj2Badge("evj2PostHubjectBadge", "POST hubject: " + postHubject.outcome + " (" + postHubject.reasonCode + ")");
+        showEvj2Badge("evj2PostGireveBadge", "POST gireve: " + postGireve.outcome + " (" + postGireve.reasonCode + ")");
+        showEvj2Badge("evj2RevokeSlaBadge", "REVOKE SLA: " + slaMs + " ms");
+
+        const dispatch1 = await authedJson(
+          "/v1/operator/propagation/dispatch",
+          "POST",
+          {},
+          { "X-Correlation-Id": corrId }
+        );
+        const tasks = await authedJson("/v1/operator/propagation/tasks", "GET");
+        const rendered = renderEvj2Tasks(tasks);
+        document.getElementById("evj2RetryBtn").disabled = false;
+        output.textContent = JSON.stringify(
+          { phase: "post-revoke", slaMs, revHubject: revHubject.status, revGireve: revGireve.status, postHubject, postGireve, dispatch1, tasks: rendered.filtered },
+          null,
+          2
+        );
+      } catch (err) {
+        output.textContent = "ERROR: " + err.message;
+      }
+    });
+
+    document.getElementById("evj2RetryBtn").addEventListener("click", async () => {
+      const output = document.getElementById("evj2Output");
+      try {
+        let dispatchRes = await authedJson("/v1/operator/propagation/dispatch", "POST", {});
+        let tasks = await authedJson("/v1/operator/propagation/tasks", "GET");
+        let rendered = renderEvj2Tasks(tasks);
+
+        if (rendered.gireveTask && rendered.gireveTask.status === "FAILED_RETRYABLE" && rendered.gireveTask.dueAt) {
+          const dueMs = Date.parse(rendered.gireveTask.dueAt);
+          if (!Number.isNaN(dueMs) && dueMs - Date.now() <= 5000) {
+            const waitMs = Math.min(Math.max(dueMs - Date.now() + 200, 250), 3000);
+            await new Promise((resolve) => setTimeout(resolve, waitMs));
+            dispatchRes = await authedJson("/v1/operator/propagation/dispatch", "POST", {});
+            tasks = await authedJson("/v1/operator/propagation/tasks", "GET");
+            rendered = renderEvj2Tasks(tasks);
+          }
+        }
+        output.textContent = JSON.stringify(
+          { phase: "retry-propagation", dispatchRes, tasks: rendered.filtered },
+          null,
+          2
+        );
       } catch (err) {
         output.textContent = "ERROR: " + err.message;
       }

@@ -19,6 +19,7 @@ import java.time.Instant;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -31,6 +32,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
+import redis.clients.jedis.JedisPoolConfig;
 
 /**
  * Backing-service store persisting consent grants, signed ISO/IEC TS 27560 receipts, KVKK safeguards,
@@ -47,6 +49,8 @@ public class PostgresRedisConsentStore {
         Connection get() throws SQLException;
     }
 
+    private static final int REDIS_TIMEOUT_MS = 250;
+
     private static final String DEBIT_SPEND_CAP_LUA =
             "local cap = tonumber(redis.call('GET', KEYS[1])); "
                     + "if not cap then return 1 end; "
@@ -54,6 +58,20 @@ public class PostgresRedisConsentStore {
                     + "local cur = tonumber(redis.call('GET', KEYS[2]) or '0'); "
                     + "if cur + amt > cap then return 0 end; "
                     + "redis.call('INCRBY', KEYS[2], amt); "
+                    + "return 1;";
+
+    private static final String UPSERT_REVOCATION_MARKER_LUA =
+            "local cur = redis.call('GET', KEYS[1]); "
+                    + "local nextTs = tonumber(ARGV[1]); "
+                    + "if cur then "
+                    + "local sep1 = string.find(cur, '|', 1, true); "
+                    + "local sep2 = sep1 and string.find(cur, '|', sep1 + 1, true) or nil; "
+                    + "if sep2 then "
+                    + "local curTs = tonumber(string.sub(cur, sep2 + 1)) or 0; "
+                    + "if curTs > nextTs then return 0 end; "
+                    + "end; "
+                    + "end; "
+                    + "redis.call('SET', KEYS[1], ARGV[2]); "
                     + "return 1;";
 
     private final ConsentReadModelStore readModelStore;
@@ -186,46 +204,48 @@ public class PostgresRedisConsentStore {
     }
 
     public SafeguardProjection saveSafeguard(SafeguardProjection safeguard) {
-        SafeguardProjection stored = readModelStore.upsertSafeguard(safeguard);
+        Objects.requireNonNull(safeguard, "safeguard must not be null");
         if (!databaseUrl.isBlank()) {
             String sql = "INSERT INTO consent_safeguards ("
                     + "safeguard_id, tenant_id, version, hub_id, destination_country, mechanism, status, "
                     + "board_notification_ref, effective_from, expires_at, updated_at) "
                     + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                     + "ON CONFLICT (safeguard_id) DO UPDATE SET "
-                    + "version = EXCLUDED.version, status = EXCLUDED.status, "
-                    + "expires_at = EXCLUDED.expires_at, updated_at = EXCLUDED.updated_at";
+                    + "version = EXCLUDED.version, hub_id = EXCLUDED.hub_id, "
+                    + "destination_country = EXCLUDED.destination_country, mechanism = EXCLUDED.mechanism, "
+                    + "status = EXCLUDED.status, board_notification_ref = EXCLUDED.board_notification_ref, "
+                    + "effective_from = EXCLUDED.effective_from, expires_at = EXCLUDED.expires_at, "
+                    + "updated_at = EXCLUDED.updated_at "
+                    + "WHERE consent_safeguards.version < EXCLUDED.version "
+                    + "OR (consent_safeguards.version = EXCLUDED.version "
+                    + "AND consent_safeguards.status = 'ACTIVE' "
+                    + "AND EXCLUDED.status <> 'ACTIVE')";
             try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
-                ps.setObject(1, stored.safeguardId());
-                ps.setString(2, stored.tenantId());
-                ps.setLong(3, stored.version());
-                ps.setString(4, stored.hubId());
-                ps.setString(5, stored.destinationCountry());
-                ps.setString(6, stored.mechanism());
-                ps.setString(7, stored.status().name());
-                ps.setString(8, stored.boardNotificationRef());
-                ps.setObject(9, stored.effectiveFrom() == null ? null : java.sql.Timestamp.from(
-                        stored.effectiveFrom()));
-                ps.setObject(10, stored.expiresAt() == null ? null : java.sql.Timestamp.from(stored.expiresAt()));
-                ps.setObject(11, java.sql.Timestamp.from(stored.updatedAt()));
+                ps.setObject(1, safeguard.safeguardId());
+                ps.setString(2, safeguard.tenantId());
+                ps.setLong(3, safeguard.version());
+                ps.setString(4, safeguard.hubId());
+                ps.setString(5, safeguard.destinationCountry());
+                ps.setString(6, safeguard.mechanism());
+                ps.setString(7, safeguard.status().name());
+                ps.setString(8, safeguard.boardNotificationRef());
+                ps.setObject(9, safeguard.effectiveFrom() == null ? null : java.sql.Timestamp.from(
+                        safeguard.effectiveFrom()));
+                ps.setObject(10, safeguard.expiresAt() == null ? null : java.sql.Timestamp.from(
+                        safeguard.expiresAt()));
+                ps.setObject(11, java.sql.Timestamp.from(safeguard.updatedAt()));
                 ps.executeUpdate();
             } catch (SQLException ex) {
                 throw new IllegalStateException("Failed persisting safeguard in PostgreSQL", ex);
             }
         }
-        return stored;
+        return readModelStore.upsertSafeguard(safeguard);
     }
 
     public GrantRecord saveGrant(GrantRecord record) {
-        GrantProjection storedProj = readModelStore.upsertGrant(record.projection());
-        GrantRecord stored = new GrantRecord(
-                storedProj,
-                record.mandateId(),
-                record.emaid(),
-                record.spendCapMinor(),
-                record.receiptJws());
-        grantRecords.put(storedProj.grantId(), stored);
-        setSpendCap(storedProj.tenantId(), storedProj.driverRef(), stored.spendCapMinor());
+        Objects.requireNonNull(record, "record must not be null");
+        GrantProjection incoming = Objects.requireNonNull(record.projection(), "projection must not be null");
+        Instant effectiveGrantedAt = incoming.grantedAt() == null ? incoming.updatedAt() : incoming.grantedAt();
 
         if (!databaseUrl.isBlank()) {
             String sql = "INSERT INTO consent_grants ("
@@ -234,32 +254,57 @@ public class PostgresRedisConsentStore {
                     + "revoked_at, updated_at) "
                     + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                     + "ON CONFLICT (grant_id) DO UPDATE SET "
-                    + "version = EXCLUDED.version, status = EXCLUDED.status, "
-                    + "revoked_at = EXCLUDED.revoked_at, updated_at = EXCLUDED.updated_at";
+                    + "version = EXCLUDED.version, hub_id = EXCLUDED.hub_id, "
+                    + "purposes = EXCLUDED.purposes, data_categories = EXCLUDED.data_categories, "
+                    + "status = EXCLUDED.status, safeguard_id = EXCLUDED.safeguard_id, "
+                    + "receipt_jws = EXCLUDED.receipt_jws, expires_at = EXCLUDED.expires_at, "
+                    + "revoked_at = COALESCE(EXCLUDED.revoked_at, consent_grants.revoked_at), "
+                    + "updated_at = EXCLUDED.updated_at "
+                    + "WHERE consent_grants.tenant_id = EXCLUDED.tenant_id "
+                    + "AND (consent_grants.version < EXCLUDED.version "
+                    + "OR (consent_grants.version = EXCLUDED.version "
+                    + "AND consent_grants.status <> 'REVOKED' "
+                    + "AND EXCLUDED.status = 'REVOKED'))";
             try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
-                ps.setObject(1, storedProj.grantId());
-                ps.setString(2, stored.mandateId());
-                ps.setString(3, storedProj.tenantId());
-                ps.setLong(4, storedProj.version());
-                ps.setString(5, storedProj.driverRef());
-                ps.setString(6, storedProj.hubId());
-                ps.setString(7, String.join(",", storedProj.purposes()));
-                ps.setString(8, String.join(",", storedProj.dataCategories()));
-                ps.setString(9, storedProj.status().name());
-                ps.setObject(10, storedProj.safeguardId());
-                ps.setString(11, stored.emaid());
-                ps.setLong(12, stored.spendCapMinor());
-                ps.setString(13, stored.receiptJws());
-                ps.setObject(14, java.sql.Timestamp.from(storedProj.grantedAt()));
-                ps.setObject(15, storedProj.expiresAt() == null ? null : java.sql.Timestamp.from(
-                        storedProj.expiresAt()));
-                ps.setObject(16, storedProj.revokedAt() == null ? null : java.sql.Timestamp.from(
-                        storedProj.revokedAt()));
-                ps.setObject(17, java.sql.Timestamp.from(storedProj.updatedAt()));
+                ps.setObject(1, incoming.grantId());
+                ps.setString(2, record.mandateId());
+                ps.setString(3, incoming.tenantId());
+                ps.setLong(4, incoming.version());
+                ps.setString(5, incoming.driverRef());
+                ps.setString(6, incoming.hubId());
+                ps.setString(7, String.join(",", incoming.purposes()));
+                ps.setString(8, String.join(",", incoming.dataCategories()));
+                ps.setString(9, incoming.status().name());
+                ps.setObject(10, incoming.safeguardId());
+                ps.setString(11, record.emaid());
+                ps.setLong(12, record.spendCapMinor());
+                ps.setString(13, record.receiptJws());
+                ps.setObject(14, java.sql.Timestamp.from(effectiveGrantedAt));
+                ps.setObject(15, incoming.expiresAt() == null ? null : java.sql.Timestamp.from(
+                        incoming.expiresAt()));
+                ps.setObject(16, incoming.revokedAt() == null ? null : java.sql.Timestamp.from(
+                        incoming.revokedAt()));
+                ps.setObject(17, java.sql.Timestamp.from(incoming.updatedAt()));
                 ps.executeUpdate();
             } catch (SQLException ex) {
                 throw new IllegalStateException("Failed persisting consent grant in PostgreSQL", ex);
             }
+        }
+
+        if (incoming.status() == GrantStatus.REVOKED) {
+            persistRedisRevocationMarker(incoming);
+        }
+
+        GrantProjection storedProj = readModelStore.upsertGrant(incoming);
+        GrantRecord stored = new GrantRecord(
+                storedProj,
+                record.mandateId(),
+                record.emaid(),
+                record.spendCapMinor(),
+                record.receiptJws());
+        grantRecords.put(storedProj.grantId(), stored);
+        if (storedProj.status() == GrantStatus.ACTIVE) {
+            setSpendCap(storedProj.tenantId(), storedProj.driverRef(), stored.spendCapMinor());
         }
         return stored;
     }
@@ -274,7 +319,29 @@ public class PostgresRedisConsentStore {
             String hubId,
             String purposeCode) {
         return readModelStore.findLatestGrant(tenantId, driverRef, hubId, purposeCode)
+                .filter(gp -> gp.status() == GrantStatus.ACTIVE)
+                .filter(gp -> !readModelStore.isSupersededByRevocation(gp))
                 .map(gp -> grantRecords.get(gp.grantId()));
+    }
+
+    public Optional<RevocationMarker> findRedisRevocationMarker(
+            String tenantId,
+            String driverRef,
+            String purposeCode) {
+        if (jedisPool == null || tenantId == null || driverRef == null || purposeCode == null) {
+            return Optional.empty();
+        }
+        String key = revocationRedisKey(
+                tenantId.trim().toLowerCase(Locale.ROOT),
+                driverRef.trim(),
+                purposeCode.trim().toUpperCase(Locale.ROOT));
+        try (Jedis jedis = jedisPool.getResource()) {
+            String raw = jedis.get(key);
+            if (raw == null || raw.isBlank()) {
+                return Optional.empty();
+            }
+            return Optional.of(parseRevocationMarker(raw));
+        }
     }
 
     public boolean tryDebitSpendCap(String tenantId, String driverRef, long amountMinor) {
@@ -413,6 +480,36 @@ public class PostgresRedisConsentStore {
         }
     }
 
+    private void persistRedisRevocationMarker(GrantProjection revokedGrant) {
+        if (jedisPool == null) {
+            return;
+        }
+        Instant revAt = ConsentReadModelStore.effectiveRevokedAt(revokedGrant);
+        long revMs = revAt.toEpochMilli();
+        String payload = revokedGrant.grantId() + "|" + revokedGrant.version() + "|" + revMs;
+        try (Jedis jedis = jedisPool.getResource()) {
+            for (String purpose : revokedGrant.purposes()) {
+                String key = revocationRedisKey(revokedGrant.tenantId(), revokedGrant.driverRef(), purpose);
+                jedis.eval(UPSERT_REVOCATION_MARKER_LUA, List.of(key), List.of(Long.toString(revMs), payload));
+            }
+        }
+    }
+
+    private static String revocationRedisKey(String tenantId, String driverRef, String purposeCode) {
+        return "evpnc:revoked:" + tenantId + ":" + driverRef + ":" + purposeCode;
+    }
+
+    private static RevocationMarker parseRevocationMarker(String raw) {
+        String[] parts = raw.split("\\|");
+        if (parts.length != 3) {
+            throw new IllegalStateException("Malformed Redis revocation marker");
+        }
+        return new RevocationMarker(
+                UUID.fromString(parts[0]),
+                Long.parseLong(parts[1]),
+                Instant.ofEpochMilli(Long.parseLong(parts[2])));
+    }
+
     private Connection openConnection() throws SQLException {
         return connectionSupplier.get();
     }
@@ -421,7 +518,8 @@ public class PostgresRedisConsentStore {
         if (redisUrl == null || redisUrl.isBlank()) {
             return null;
         }
-        return new JedisPool(URI.create(redisUrl));
+        JedisPoolConfig poolConfig = new JedisPoolConfig();
+        return new JedisPool(poolConfig, URI.create(redisUrl), REDIS_TIMEOUT_MS, REDIS_TIMEOUT_MS);
     }
 
     private static Instant toInstant(java.sql.Timestamp ts) {
@@ -433,6 +531,12 @@ public class PostgresRedisConsentStore {
                 .map(String::trim)
                 .filter(s -> !s.isEmpty())
                 .collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
+    }
+
+    /**
+     * Durable cross-hub revocation marker stored in Redis.
+     */
+    public record RevocationMarker(UUID grantId, long version, Instant revokedAt) {
     }
 
     /**

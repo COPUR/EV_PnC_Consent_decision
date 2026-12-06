@@ -5,8 +5,10 @@ import com.evpnc.consent.decision.model.GrantProjection;
 import com.evpnc.consent.decision.model.GrantStatus;
 import com.evpnc.consent.decision.model.SafeguardProjection;
 import com.evpnc.consent.decision.model.SafeguardStatus;
+import java.time.Instant;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -22,6 +24,8 @@ public class ConsentReadModelStore {
     private final ConcurrentHashMap<UUID, GrantProjection> grantsById = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<DriverHubKey, CopyOnWriteArrayList<UUID>> grantIdsByDriverHub =
             new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<DriverPurposeKey, CopyOnWriteArrayList<UUID>> grantIdsByDriverPurpose =
+            new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, SafeguardProjection> safeguardsById = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<TenantHubKey, UUID> latestSafeguardByHub = new ConcurrentHashMap<>();
 
@@ -32,6 +36,9 @@ public class ConsentReadModelStore {
     public GrantProjection upsertGrant(GrantProjection incoming) {
         Objects.requireNonNull(incoming, "incoming grant projection must not be null");
         GrantProjection stored = grantsById.compute(incoming.grantId(), (id, existing) -> {
+            if (existing != null && !existing.tenantId().equals(incoming.tenantId())) {
+                throw new IllegalArgumentException("grantId belongs to another tenant");
+            }
             if (existing != null && incoming.version() < existing.version()) {
                 return existing;
             }
@@ -48,9 +55,18 @@ public class ConsentReadModelStore {
         grantIdsByDriverHub.computeIfAbsent(key, ignored -> new CopyOnWriteArrayList<>())
                 .addIfAbsent(stored.grantId());
 
-        // Immediately evict cached ALLOW decisions for this driver/hub or grantId on any state update.
-        cache.invalidateGrantId(stored.grantId());
+        for (String purpose : stored.purposes()) {
+            DriverPurposeKey dpKey = new DriverPurposeKey(stored.tenantId(), stored.driverRef(), purpose);
+            grantIdsByDriverPurpose.computeIfAbsent(dpKey, ignored -> new CopyOnWriteArrayList<>())
+                    .addIfAbsent(stored.grantId());
+        }
+
+        // Immediately evict cached ALLOW decisions on any grant mutation, and across all hubs on REVOKED.
+        cache.invalidateGrant(stored.grantId());
         cache.invalidateDriverHub(stored.tenantId(), stored.driverRef(), stored.hubId());
+        if (stored.status() == GrantStatus.REVOKED) {
+            cache.invalidateDriverPurposes(stored.tenantId(), stored.driverRef(), stored.purposes());
+        }
         return stored;
     }
 
@@ -91,7 +107,14 @@ public class ConsentReadModelStore {
             String driverRef,
             String hubId,
             String purposeCode) {
-        DriverHubKey key = new DriverHubKey(tenantId, driverRef, hubId);
+        if (isBlank(tenantId) || isBlank(driverRef) || isBlank(hubId) || isBlank(purposeCode)) {
+            return Optional.empty();
+        }
+        String normPurpose = purposeCode.trim().toUpperCase(Locale.ROOT);
+        DriverHubKey key = new DriverHubKey(
+                tenantId.trim().toLowerCase(Locale.ROOT),
+                driverRef.trim(),
+                hubId.trim().toLowerCase(Locale.ROOT));
         List<UUID> ids = grantIdsByDriverHub.get(key);
         if (ids == null || ids.isEmpty()) {
             return Optional.empty();
@@ -99,9 +122,69 @@ public class ConsentReadModelStore {
         return ids.stream()
                 .map(grantsById::get)
                 .filter(Objects::nonNull)
-                .filter(g -> g.purposes().contains(purposeCode))
-                .max(Comparator.comparingLong(GrantProjection::version)
+                .filter(g -> g.purposes().contains(normPurpose))
+                .max(Comparator.comparing(
+                                (GrantProjection g) -> g.grantedAt() != null ? g.grantedAt() : g.updatedAt())
+                        .thenComparing(GrantProjection::updatedAt)
+                        .thenComparingLong(GrantProjection::version));
+    }
+
+    public Optional<GrantProjection> findLatestRevocationForDriverPurpose(
+            String tenantId,
+            String driverRef,
+            String purposeCode) {
+        if (isBlank(tenantId) || isBlank(driverRef) || isBlank(purposeCode)) {
+            return Optional.empty();
+        }
+        DriverPurposeKey key = new DriverPurposeKey(
+                tenantId.trim().toLowerCase(Locale.ROOT),
+                driverRef.trim(),
+                purposeCode.trim().toUpperCase(Locale.ROOT));
+        List<UUID> ids = grantIdsByDriverPurpose.get(key);
+        if (ids == null || ids.isEmpty()) {
+            return Optional.empty();
+        }
+        return ids.stream()
+                .map(grantsById::get)
+                .filter(Objects::nonNull)
+                .filter(g -> g.status() == GrantStatus.REVOKED)
+                .max(Comparator.comparing(ConsentReadModelStore::effectiveRevokedAt)
+                        .thenComparingLong(GrantProjection::version)
                         .thenComparing(GrantProjection::updatedAt));
+    }
+
+    public boolean isSupersededByRevocation(GrantProjection activeGrant) {
+        if (activeGrant == null) {
+            return false;
+        }
+        for (String purpose : activeGrant.purposes()) {
+            Optional<GrantProjection> rev = findLatestRevocationForDriverPurpose(
+                    activeGrant.tenantId(), activeGrant.driverRef(), purpose);
+            if (rev.isPresent() && isGrantSuperseded(activeGrant, rev.get().grantId(), effectiveRevokedAt(rev.get()))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static boolean isGrantSuperseded(
+            GrantProjection activeGrant,
+            UUID revokedGrantId,
+            Instant effectiveRevokedAt) {
+        if (activeGrant == null) {
+            return true;
+        }
+        if (revokedGrantId != null && revokedGrantId.equals(activeGrant.grantId())) {
+            return true;
+        }
+        if (activeGrant.grantedAt() == null || effectiveRevokedAt == null) {
+            return true;
+        }
+        return !activeGrant.grantedAt().isAfter(effectiveRevokedAt);
+    }
+
+    public static Instant effectiveRevokedAt(GrantProjection revokedGrant) {
+        return revokedGrant.revokedAt() != null ? revokedGrant.revokedAt() : revokedGrant.updatedAt();
     }
 
     public boolean hasOtherActivePurposeGrant(
@@ -109,7 +192,23 @@ public class ConsentReadModelStore {
             String driverRef,
             String hubId,
             String excludedPurpose) {
-        DriverHubKey key = new DriverHubKey(tenantId, driverRef, hubId);
+        return hasOtherActivePurposeGrant(tenantId, driverRef, hubId, excludedPurpose, null);
+    }
+
+    public boolean hasOtherActivePurposeGrant(
+            String tenantId,
+            String driverRef,
+            String hubId,
+            String excludedPurpose,
+            Instant now) {
+        if (isBlank(tenantId) || isBlank(driverRef) || isBlank(hubId) || isBlank(excludedPurpose)) {
+            return false;
+        }
+        String normExcluded = excludedPurpose.trim().toUpperCase(Locale.ROOT);
+        DriverHubKey key = new DriverHubKey(
+                tenantId.trim().toLowerCase(Locale.ROOT),
+                driverRef.trim(),
+                hubId.trim().toLowerCase(Locale.ROOT));
         List<UUID> ids = grantIdsByDriverHub.get(key);
         if (ids == null || ids.isEmpty()) {
             return false;
@@ -117,17 +216,25 @@ public class ConsentReadModelStore {
         return ids.stream()
                 .map(grantsById::get)
                 .filter(Objects::nonNull)
-                .anyMatch(g -> g.status() == GrantStatus.ACTIVE && !g.purposes().contains(excludedPurpose));
+                .anyMatch(g -> g.status() == GrantStatus.ACTIVE
+                        && !g.purposes().contains(normExcluded)
+                        && (now == null || !g.isExpiredAt(now))
+                        && !isSupersededByRevocation(g));
     }
 
     public Optional<SafeguardProjection> findSafeguard(String tenantId, String hubId, UUID preferredSafeguardId) {
+        if (isBlank(tenantId) || isBlank(hubId)) {
+            return Optional.empty();
+        }
+        String normTenant = tenantId.trim().toLowerCase(Locale.ROOT);
+        String normHub = hubId.trim().toLowerCase(Locale.ROOT);
         if (preferredSafeguardId != null) {
             SafeguardProjection preferred = safeguardsById.get(preferredSafeguardId);
-            if (preferred != null && preferred.tenantId().equals(tenantId) && preferred.hubId().equals(hubId)) {
+            if (preferred != null && preferred.tenantId().equals(normTenant) && preferred.hubId().equals(normHub)) {
                 return Optional.of(preferred);
             }
         }
-        UUID hubSafeguardId = latestSafeguardByHub.get(new TenantHubKey(tenantId, hubId));
+        UUID hubSafeguardId = latestSafeguardByHub.get(new TenantHubKey(normTenant, normHub));
         if (hubSafeguardId == null) {
             return Optional.empty();
         }
@@ -137,12 +244,20 @@ public class ConsentReadModelStore {
     public void clear() {
         grantsById.clear();
         grantIdsByDriverHub.clear();
+        grantIdsByDriverPurpose.clear();
         safeguardsById.clear();
         latestSafeguardByHub.clear();
         cache.clear();
     }
 
+    private static boolean isBlank(String value) {
+        return value == null || value.isBlank();
+    }
+
     private record DriverHubKey(String tenantId, String driverRef, String hubId) {
+    }
+
+    private record DriverPurposeKey(String tenantId, String driverRef, String purposeCode) {
     }
 
     private record TenantHubKey(String tenantId, String hubId) {
