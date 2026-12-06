@@ -116,6 +116,39 @@ public class OperatorRegistryProxyController {
         return forward("POST", "/v1/propagation/dispatch", null, tenantId, body, request);
     }
 
+    @GetMapping("/outbox/events")
+    public ResponseEntity<String> listOutboxEvents(@RequestHeader(DecisionController.HEADER_TENANT_ID) String tenantId,
+            @RequestParam(required = false) String topic, @RequestParam(required = false) String status,
+            @RequestParam(required = false) String aggregateId, @RequestParam(required = false) String driverRef,
+            @RequestParam(required = false) Integer limit, HttpServletRequest request) {
+        List<String> p = new ArrayList<>();
+        addQueryParam(p, "topic", topic); addQueryParam(p, "status", status);
+        addQueryParam(p, "aggregateId", aggregateId); addQueryParam(p, "driverRef", driverRef);
+        if (limit != null) { addQueryParam(p, "limit", Integer.toString(limit)); }
+        return forward("GET", "/v1/outbox/events", p, tenantId, null, request);
+    }
+
+    @GetMapping("/outbox/status")
+    public ResponseEntity<String> getOutboxStatus(@RequestHeader(DecisionController.HEADER_TENANT_ID) String tenantId,
+            @RequestParam(required = false) String driverRef, @RequestParam(required = false) String aggregateId,
+            HttpServletRequest request) {
+        List<String> p = new ArrayList<>();
+        addQueryParam(p, "driverRef", driverRef); addQueryParam(p, "aggregateId", aggregateId);
+        return forward("GET", "/v1/outbox/status", p, tenantId, null, request);
+    }
+
+    @PostMapping("/outbox/relay/{action}")
+    public ResponseEntity<String> controlOutboxRelay(
+            @RequestHeader(DecisionController.HEADER_TENANT_ID) String tenantId, @PathVariable String action,
+            @RequestBody(required = false) String body, HttpServletRequest request) {
+        String target = switch (action) {
+            case "pause", "resume", "flush", "restart" -> action; case "run-once" -> "flush";
+            default -> throw new DecisionApiException(
+                    HttpStatus.NOT_FOUND, "UNKNOWN_RELAY_ACTION", "Unsupported outbox relay action: " + action);
+        };
+        return forward("POST", "/v1/outbox/relay/" + target, null, tenantId, body, request);
+    }
+
     private ResponseEntity<String> forward(
             String method,
             String path,
