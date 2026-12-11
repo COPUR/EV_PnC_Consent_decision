@@ -7,9 +7,12 @@ import com.evpnc.consent.decision.model.SafeguardStatus;
 import com.evpnc.consent.decision.persistence.PostgresRedisConsentStore;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.format.DateTimeParseException;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
@@ -24,6 +27,8 @@ import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.errors.WakeupException;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.slf4j.Logger;
@@ -155,22 +160,40 @@ public class ConsentEventsKafkaConsumer implements AutoCloseable {
             return 0;
         }
         int seen = 0;
-        for (ConsumerRecord<String, String> record : records) {
-            seen++;
-            try {
-                handleRecord(record);
-            } catch (JacksonException | IllegalArgumentException ex) {
-                poisonPillCount.incrementAndGet();
-                log.warn("Skipping malformed projection event topic={} partition={} offset={} reason={}",
-                        record.topic(), record.partition(), record.offset(), ex.getClass().getSimpleName());
-            } catch (RuntimeException ex) {
-                transientFailureCount.incrementAndGet();
-                log.error("Transient failure processing projection event topic={} partition={} offset={} reason={}",
-                        record.topic(), record.partition(), record.offset(), ex.getClass().getSimpleName());
-                return seen;
+        Map<TopicPartition, OffsetAndMetadata> completedOffsets = new LinkedHashMap<>();
+        boolean hadTransientFailure = false;
+        for (TopicPartition tp : records.partitions()) {
+            List<ConsumerRecord<String, String>> partRecords = records.records(tp);
+            if (partRecords.isEmpty()) {
+                continue;
+            }
+            if (hadTransientFailure) {
+                consumer.seek(tp, partRecords.getFirst().offset());
+                continue;
+            }
+            for (ConsumerRecord<String, String> record : partRecords) {
+                seen++;
+                try {
+                    handleRecord(record);
+                    completedOffsets.put(tp, new OffsetAndMetadata(record.offset() + 1L));
+                } catch (JacksonException | IllegalArgumentException ex) {
+                    poisonPillCount.incrementAndGet();
+                    completedOffsets.put(tp, new OffsetAndMetadata(record.offset() + 1L));
+                    log.warn("Skipping malformed projection event topic={} partition={} offset={} reason={}",
+                            record.topic(), record.partition(), record.offset(), ex.getClass().getSimpleName());
+                } catch (RuntimeException ex) {
+                    transientFailureCount.incrementAndGet();
+                    log.error("Transient failure processing projection event topic={} partition={} offset={} reason={}",
+                            record.topic(), record.partition(), record.offset(), ex.getClass().getSimpleName());
+                    consumer.seek(tp, record.offset());
+                    hadTransientFailure = true;
+                    break;
+                }
             }
         }
-        consumer.commitSync();
+        if (!completedOffsets.isEmpty()) {
+            consumer.commitSync(completedOffsets);
+        }
         return seen;
     }
 
@@ -195,15 +218,17 @@ public class ConsentEventsKafkaConsumer implements AutoCloseable {
     }
 
     private void runLoop() {
-        try (Consumer<String, String> consumer = consumerFactory.get()) {
-            activeConsumer.set(consumer);
-            consumer.subscribe(List.of(grantChangedTopic, safeguardChangedTopic));
+        try {
             while (running.get()) {
-                try {
-                    int beforeFailures = (int) transientFailureCount.get();
-                    pollOnce(consumer);
-                    if (transientFailureCount.get() > beforeFailures) {
-                        sleepQuietly(250L);
+                try (Consumer<String, String> consumer = consumerFactory.get()) {
+                    activeConsumer.set(consumer);
+                    consumer.subscribe(List.of(grantChangedTopic, safeguardChangedTopic));
+                    while (running.get()) {
+                        long beforeFailures = transientFailureCount.get();
+                        pollOnce(consumer);
+                        if (transientFailureCount.get() > beforeFailures) {
+                            sleepQuietly(250L);
+                        }
                     }
                 } catch (WakeupException ex) {
                     if (!running.get()) {
@@ -211,8 +236,10 @@ public class ConsentEventsKafkaConsumer implements AutoCloseable {
                     }
                 } catch (RuntimeException ex) {
                     transientFailureCount.incrementAndGet();
-                    log.error("Kafka consumer poll error reason={}", ex.getClass().getSimpleName());
+                    log.error("Kafka consumer lifecycle error reason={}", ex.getClass().getSimpleName());
                     sleepQuietly(250L);
+                } finally {
+                    activeConsumer.set(null);
                 }
             }
         } finally {
@@ -347,7 +374,11 @@ public class ConsentEventsKafkaConsumer implements AutoCloseable {
         if (!node.isString() || node.asString().isBlank()) {
             throw new IllegalArgumentException(field + " must be an ISO-8601 instant string");
         }
-        return Instant.parse(node.asString().trim());
+        try {
+            return Instant.parse(node.asString().trim());
+        } catch (DateTimeParseException ex) {
+            throw new IllegalArgumentException(field + " must be a valid ISO-8601 instant", ex);
+        }
     }
 
     private static UUID parseUuid(String raw, String field) {
