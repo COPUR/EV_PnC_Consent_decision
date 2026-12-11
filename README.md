@@ -13,8 +13,39 @@ Part of the **EV Owners Roaming Consent** project: a central, neutral consent re
 - **REST Endpoints (`api`)**:
   - `POST /v1/decisions/evaluate` (canonical OpenAPI 3.1 path + `POST /v1/decisions:evaluate` alias)
   - `POST /v1/grants`, `GET /v1/grants/{grantId}/receipt`, `POST /v1/sessions/authorize`
+  - `POST /v1/sessions/pre-authorize`, `POST /v1/sessions/{sessionId}/capture`, `POST /v1/sessions/{sessionId}/release`, `GET /v1/sessions/{sessionId}` (`EV-J4-CAPTURE` spend-cap hold, single-invoice capture, decline compensation, and duplicate-CDR idempotency)
   - `POST /v1/projections/grants`, `POST /v1/projections/safeguards`
   - `/actuator/health`, `/actuator/health/liveness`, `/actuator/health/readiness`
+
+## EV-J4-CAPTURE Session Settlement Flow
+
+```mermaid
+sequenceDiagram
+    participant Op as Operator / eMSP
+    participant PDP as Consent Decision PDP
+    participant Cap as Spend-Cap Store (Redis/Local)
+    participant Outbox as Outbox (ev.consent.session-capture.v1)
+
+    Op->>PDP: POST /v1/sessions/pre-authorize (Idempotency-Key)
+    PDP->>Cap: tryDebitSpendCap(tenant, driver, amountMinor)
+    PDP-->>Op: 201 PRE_AUTHORIZED (invoiceCount=0)
+
+    alt Payment Provider Approves Capture
+        Op->>PDP: POST /v1/sessions/{id}/capture (cdrId, CAPTURED)
+        PDP->>Outbox: insertIdempotent(SessionCaptured)
+        PDP-->>Op: 200 CAPTURED (invoiceRef, invoiceCount=1)
+        Op->>PDP: Duplicate CDR / Timeout Retry (same cdrId)
+        PDP-->>Op: 200 CAPTURED (idempotentReplay=true, invoiceCount=1)
+    else Payment Provider Declines Capture
+        Op->>PDP: POST /v1/sessions/{id}/capture (cdrId, DECLINED)
+        PDP->>Cap: releaseSpendCap(tenant, driver, preAuthAmount)
+        PDP->>Outbox: insertIdempotent(SessionPreAuthReleased)
+        PDP-->>Op: 200 RELEASED (invoiceRef=null, invoiceCount=0)
+    else Payment Provider Timeout
+        Op->>PDP: POST /v1/sessions/{id}/capture (cdrId, TIMEOUT)
+        PDP-->>Op: 504 CAPTURE_PROVIDER_TIMEOUT (pre-auth kept, no invoice)
+    end
+```
 
 ## Tech Stack
 
