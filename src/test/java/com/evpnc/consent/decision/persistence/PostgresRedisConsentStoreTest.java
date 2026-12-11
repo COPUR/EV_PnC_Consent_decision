@@ -65,9 +65,19 @@ class PostgresRedisConsentStoreTest {
 
         assertThat(store.tryDebitSpendCap("tr-evpnc-emsp-01", "drv-hydrated", 600L)).isTrue();
         assertThat(store.tryDebitSpendCap("tr-evpnc-emsp-01", "drv-hydrated", 500L)).isFalse();
+        assertThat(store.currentSpentMinor("tr-evpnc-emsp-01", "drv-hydrated")).isEqualTo(600L);
+        assertThat(store.releaseSpendCap("tr-evpnc-emsp-01", "drv-hydrated", 0L)).isEqualTo(600L);
+        assertThat(store.releaseSpendCap("tr-evpnc-emsp-01", "drv-hydrated", 250L)).isEqualTo(350L);
+        assertThat(store.releaseSpendCap("tr-evpnc-emsp-01", "drv-hydrated", 900L)).isEqualTo(0L);
+        assertThat(store.tryDebitSpendCap("tr-evpnc-emsp-01", "drv-hydrated", 600L)).isTrue();
+        assertThatThrownBy(() -> store.releaseSpendCap("tr-evpnc-emsp-01", "drv-hydrated", -1L))
+                .isInstanceOf(IllegalArgumentException.class);
 
-        store.saveSession(UUID.randomUUID(), "tr-evpnc-emsp-01", grantId, UUID.randomUUID(),
-                "drv-hydrated", "TR*EMS*C0001*1", 600L, "TRY", "CAPTURED", now);
+        UUID sessionId = UUID.randomUUID();
+        store.saveSession(sessionId, "tr-evpnc-emsp-01", grantId, UUID.randomUUID(),
+                "drv-hydrated", "TR*EMS*C0001*1", 600L, "TRY", "PRE_AUTHORIZED", now);
+        store.updateSessionState(sessionId, "tr-evpnc-emsp-01", "CAPTURED", 600L);
+        assertThat(executedSql.getLast()).contains("UPDATE charging_sessions");
 
         // Revoking grant updates Postgres with hub_id + COALESCE(revoked_at) and clears findActiveGrant.
         GrantProjection revoked = new GrantProjection(
@@ -111,6 +121,9 @@ class PostgresRedisConsentStoreTest {
         assertThatThrownBy(() -> failing.saveSession(
                 UUID.randomUUID(), "tr-evpnc-emsp-01", UUID.randomUUID(), UUID.randomUUID(),
                 "d1", "TR*1", 100L, "TRY", "CAPTURED", now))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> failing.updateSessionState(
+                UUID.randomUUID(), "tr-evpnc-emsp-01", "RELEASED", 0L))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(readModel.findLatestGrant("tr-evpnc-emsp-01", "d1", "hubject", "P")).isEmpty();
     }

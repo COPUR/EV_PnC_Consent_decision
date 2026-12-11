@@ -60,6 +60,14 @@ public class PostgresRedisConsentStore {
                     + "redis.call('INCRBY', KEYS[2], amt); "
                     + "return 1;";
 
+    private static final String RELEASE_SPEND_CAP_LUA =
+            "local amt = tonumber(ARGV[1]); "
+                    + "local cur = tonumber(redis.call('GET', KEYS[1]) or '0'); "
+                    + "local nextVal = cur - amt; "
+                    + "if nextVal < 0 then nextVal = 0 end; "
+                    + "redis.call('SET', KEYS[1], tostring(nextVal)); "
+                    + "return nextVal;";
+
     private static final String UPSERT_REVOCATION_MARKER_LUA =
             "local cur = redis.call('GET', KEYS[1]); "
                     + "local nextTs = tonumber(ARGV[1]); "
@@ -370,6 +378,62 @@ public class PostgresRedisConsentStore {
             return current + amountMinor;
         });
         return allowed.get();
+    }
+
+    public long releaseSpendCap(String tenantId, String driverRef, long amountMinor) {
+        if (amountMinor < 0) {
+            throw new IllegalArgumentException("amountMinor must not be negative");
+        }
+        String keySpent = "evpnc:spent:" + tenantId + ":" + driverRef;
+        if (amountMinor == 0) {
+            return currentSpentMinor(tenantId, driverRef);
+        }
+        if (jedisPool != null) {
+            try (Jedis jedis = jedisPool.getResource()) {
+                Object result = jedis.eval(
+                        RELEASE_SPEND_CAP_LUA,
+                        List.of(keySpent),
+                        List.of(Long.toString(amountMinor)));
+                return result instanceof Number n ? n.longValue() : 0L;
+            }
+        }
+        Long updated = spentCache.compute(keySpent, (ignored, existing) -> {
+            long current = existing == null ? 0L : existing;
+            return Math.max(0L, current - amountMinor);
+        });
+        return updated == null ? 0L : updated;
+    }
+
+    public long currentSpentMinor(String tenantId, String driverRef) {
+        String keySpent = "evpnc:spent:" + tenantId + ":" + driverRef;
+        if (jedisPool != null) {
+            try (Jedis jedis = jedisPool.getResource()) {
+                String raw = jedis.get(keySpent);
+                return (raw == null || raw.isBlank()) ? 0L : Long.parseLong(raw.trim());
+            }
+        }
+        return spentCache.getOrDefault(keySpent, 0L);
+    }
+
+    public void updateSessionState(
+            UUID sessionId,
+            String tenantId,
+            String sessionState,
+            long amountMinor) {
+        if (databaseUrl.isBlank()) {
+            return;
+        }
+        String sql = "UPDATE charging_sessions SET session_state = ?, amount_minor = ? "
+                + "WHERE session_id = ? AND tenant_id = ?";
+        try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, sessionState);
+            ps.setLong(2, amountMinor);
+            ps.setObject(3, sessionId);
+            ps.setString(4, tenantId);
+            ps.executeUpdate();
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed updating charging session state in PostgreSQL", ex);
+        }
     }
 
     public void saveSession(

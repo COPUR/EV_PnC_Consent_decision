@@ -97,6 +97,28 @@
     <pre id="evj3Output" data-testid="evj3-outbox-output"></pre>
   </section>
 
+  <section class="card" id="evj4Section" data-testid="evj4-section">
+    <h2>5. EV-J4 Consented Session Capture, Compensation &amp; Duplicate CDR</h2>
+    <label for="evj4DriverRef">Driver Reference (EV-J4)</label>
+    <input id="evj4DriverRef" name="evj4DriverRef" data-testid="evj4-driver-ref" type="text" placeholder="drv_evj4_..." />
+    <label for="evj4CdrId">CDR ID</label>
+    <input id="evj4CdrId" name="evj4CdrId" data-testid="evj4-cdr-id" type="text" placeholder="CDR-EVJ4-..." />
+    <label for="evj4AmountMinor">Amount (minor units, TRY kurus)</label>
+    <input id="evj4AmountMinor" name="evj4AmountMinor" data-testid="evj4-amount-minor" type="number" value="39000" />
+    <div class="badges">
+      <button id="evj4PreAuthBtn" data-testid="evj4-preauth-btn" type="button" disabled>1. Grant &amp; Pre-Authorize</button>
+      <button id="evj4CaptureBtn" data-testid="evj4-capture-btn" type="button" disabled>2. Capture &amp; Invoice Once</button>
+      <button id="evj4DeclineBtn" data-testid="evj4-decline-btn" type="button" disabled>3. Decline Capture &amp; Release</button>
+      <button id="evj4ReplayBtn" data-testid="evj4-replay-btn" type="button" disabled>4. Replay Duplicate CDR</button>
+    </div>
+    <div id="evj4Badges" class="badges" style="display:none;">
+      <span class="badge" id="evj4StateBadge" data-testid="evj4-session-state"></span>
+      <span class="badge" id="evj4InvoiceBadge" data-testid="evj4-invoice-badge"></span>
+      <span class="badge" id="evj4ReplayBadge" data-testid="evj4-replay-badge"></span>
+    </div>
+    <pre id="evj4Output" data-testid="evj4-output"></pre>
+  </section>
+
   <script>
     let bearerToken = null;
     let activeTenant = "tr-evpnc-emsp-01";
@@ -106,6 +128,9 @@
     const evj3Buttons = ["evj3StageRevokeBtn", "evj3EvalTwiceBtn", "evj3PauseRelayBtn", "evj3FlushOneBtn",
       "evj3FlushRelayBtn", "evj3RestartRelayBtn", "evj3ResumeRelayBtn", "evj3RefreshBtn"];
     function setEvj3ButtonsDisabled(d) { for (const id of evj3Buttons) { document.getElementById(id).disabled = d; } }
+    let evj4State = { driverRef: "", sessionId: null, cdrId: "" };
+    const evj4Buttons = ["evj4PreAuthBtn", "evj4CaptureBtn", "evj4DeclineBtn", "evj4ReplayBtn"];
+    function setEvj4ButtonsDisabled(d) { for (const id of evj4Buttons) { document.getElementById(id).disabled = d; } }
 
     async function loadOidc() {
       try {
@@ -138,6 +163,7 @@
         document.getElementById("evj2RevokeBtn").disabled = true;
         document.getElementById("evj2RetryBtn").disabled = true;
         setEvj3ButtonsDisabled(true);
+        setEvj4ButtonsDisabled(true);
         return;
       }
       const data = await res.json();
@@ -146,6 +172,7 @@
       document.getElementById("runP0Btn").disabled = false;
       document.getElementById("evj2GrantBtn").disabled = false;
       setEvj3ButtonsDisabled(false);
+      document.getElementById("evj4PreAuthBtn").disabled = false;
     });
 
     async function authedJson(url, method, payload, extraHeaders = {}) {
@@ -547,6 +574,55 @@
     evj3Click("evj3FlushRelayBtn", evj3Relay("flush", {})); evj3Click("evj3RestartRelayBtn", evj3Relay("restart", { flushImmediately: true }));
     evj3Click("evj3FlushOneBtn", async () => { await authedJson("/v1/operator/outbox/relay/flush", "POST", { maxEvents: 1 }); await refreshEvj3Outbox(); });
     evj3Click("evj3RefreshBtn", refreshEvj3Outbox);
+
+    function renderEvj4(res) {
+      document.getElementById("evj4StateBadge").textContent = "STATE: " + res.sessionState;
+      document.getElementById("evj4InvoiceBadge").textContent = "INVOICES: " + res.invoiceCount + (res.invoiceRef ? (" (" + res.invoiceRef + ")") : " (none)");
+      document.getElementById("evj4ReplayBadge").textContent = "REPLAY: " + String(Boolean(res.idempotentReplay));
+      document.getElementById("evj4Badges").style.display = "flex";
+      document.getElementById("evj4Output").textContent = JSON.stringify(res, null, 2);
+    }
+    const evj4Click = (id, fn) => document.getElementById(id).addEventListener("click", async () => {
+      try { await fn(); } catch (err) { document.getElementById("evj4Output").textContent = "ERROR: " + err.message; }
+    });
+    evj4Click("evj4PreAuthBtn", async () => {
+      const ts = Date.now(), now = new Date(), exp = new Date(now.getTime() + 3600_000), ih = "Idempotency-" + "Key";
+      const dIn = document.getElementById("evj4DriverRef"), driverRef = dIn.value.trim() || ("drv_evj4_" + ts); dIn.value = driverRef;
+      const cIn = document.getElementById("evj4CdrId"), cdrId = cIn.value.trim() || ("CDR-EVJ4-" + ts); cIn.value = cdrId;
+      const amountMinor = Math.max(1, Number(document.getElementById("evj4AmountMinor").value || 39000));
+      const safeguardId = crypto.randomUUID();
+      await authedJson("/v1/projections/safeguards", "POST", {
+        safeguardId, tenantId: activeTenant, version: 1, hubId: "hubject", destinationCountry: "DE",
+        mechanism: "KVKK_STANDARD_CONTRACT", status: "ACTIVE", boardNotificationRef: "KVKK-SCC-2026-0049",
+        effectiveFrom: now.toISOString(), expiresAt: exp.toISOString(), updatedAt: now.toISOString()
+      });
+      await authedJson("/v1/grants", "POST", {
+        driverRef, hubId: "hubject", purposeCode: "CHARGING_AUTHORISATION",
+        dataCategories: ["EMAID_CONTRACT_REF", "TOKEN_UID"], safeguardId, emaid: "TR*EMS*C0049*1", spendCapMinor: 150000
+      });
+      const pre = await authedJson("/v1/sessions/pre-authorize", "POST", {
+        driverRef, hubId: "hubject", emaid: "TR*EMS*C0049*1", purposeCode: "CHARGING_AUTHORISATION",
+        requestedDataCategories: ["EMAID_CONTRACT_REF"], amountMinor, currency: "TRY"
+      }, { [ih]: "evj4-pre-" + ts });
+      evj4State = { driverRef, sessionId: pre.sessionId, cdrId };
+      document.getElementById("evj4CaptureBtn").disabled = false;
+      document.getElementById("evj4DeclineBtn").disabled = false;
+      document.getElementById("evj4ReplayBtn").disabled = false;
+      renderEvj4(pre);
+    });
+    async function runEvj4Capture(outcome) {
+      const amountMinor = Math.max(1, Number(document.getElementById("evj4AmountMinor").value || 39000));
+      const cdrId = document.getElementById("evj4CdrId").value.trim() || evj4State.cdrId;
+      const ih = "Idempotency-" + "Key";
+      const res = await authedJson("/v1/sessions/" + evj4State.sessionId + "/capture", "POST", {
+        cdrId, capturedAmountMinor: amountMinor, providerOutcome: outcome,
+        declineReason: outcome === "DECLINED" ? "INSUFFICIENT_FUNDS" : null
+      }, { [ih]: "evj4-cap-" + cdrId });
+      renderEvj4(res);
+    }
+    evj4Click("evj4CaptureBtn", () => runEvj4Capture("CAPTURED"));
+    evj4Click("evj4DeclineBtn", () => runEvj4Capture("DECLINED"));
+    evj4Click("evj4ReplayBtn", () => runEvj4Capture("CAPTURED"));
 
     loadOidc();
   </script>
