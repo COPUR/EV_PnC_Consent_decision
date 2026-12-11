@@ -53,7 +53,11 @@ public class LocalOidcIssuerService {
             "consent:decisions:evaluate",
             "consent:grants:write",
             "consent:receipts:read",
-            "consent:projections:write");
+            "consent:projections:write",
+            "payments:read",
+            "payments:write",
+            "invoices:read",
+            "invoices:write");
 
     private static final String PBKDF2_ALGORITHM = "PBKDF2WithHmacSHA256";
     private static final String PBKDF2_PREFIX = "pbkdf2";
