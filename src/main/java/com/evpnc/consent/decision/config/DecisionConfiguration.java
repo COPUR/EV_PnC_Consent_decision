@@ -2,6 +2,7 @@ package com.evpnc.consent.decision.config;
 
 import com.evpnc.consent.decision.audit.AsyncDecisionAuditSink;
 import com.evpnc.consent.decision.cache.BoundedDecisionCache;
+import com.evpnc.consent.decision.kafka.ConsentEventsKafkaConsumer;
 import com.evpnc.consent.decision.model.DecisionLoggedEvent;
 import com.evpnc.consent.decision.outbox.InMemoryOutboxRepository;
 import com.evpnc.consent.decision.outbox.KafkaOutboxPublisher;
@@ -117,5 +118,29 @@ public class DecisionConfiguration {
                 defaultTtlSeconds,
                 maxTtlSeconds,
                 markerLookup);
+    }
+
+    @Bean(initMethod = "start", destroyMethod = "close")
+    public ConsentEventsKafkaConsumer consentEventsKafkaConsumer(
+            PostgresRedisConsentStore consentStore,
+            ObjectProvider<ObjectMapper> mapper,
+            @Value("${evpnc.kafka.bootstrap-servers:}") String bootstrapServers,
+            @Value("${evpnc.kafka.consumer.group-id:con-decision-projections}") String groupId,
+            @Value("${evpnc.kafka.topics.grant-changed:ev.consent.grant-changed.v1}") String grantChangedTopic,
+            @Value("${evpnc.kafka.topics.safeguard-changed:ev.consent.safeguard-changed.v1}")
+            String safeguardChangedTopic,
+            @Value("${evpnc.kafka.consumer.poll-timeout-ms:250}") long pollTimeoutMs,
+            @Value("${evpnc.kafka.consumer.auto-offset-reset:earliest}") String autoOffsetReset,
+            @Value("${evpnc.kafka.consumer.enabled:false}") boolean enabled) {
+        return new ConsentEventsKafkaConsumer(
+                consentStore,
+                mapper.getIfAvailable(ObjectMapper::new),
+                bootstrapServers,
+                groupId,
+                grantChangedTopic,
+                safeguardChangedTopic,
+                pollTimeoutMs,
+                autoOffsetReset,
+                enabled);
     }
 }
