@@ -2,6 +2,7 @@ package com.evpnc.consent.decision.config;
 
 import com.evpnc.consent.decision.audit.AsyncDecisionAuditSink;
 import com.evpnc.consent.decision.cache.BoundedDecisionCache;
+import com.evpnc.consent.decision.cache.RedisL2DecisionCache;
 import com.evpnc.consent.decision.kafka.ConsentEventsKafkaConsumer;
 import com.evpnc.consent.decision.model.DecisionLoggedEvent;
 import com.evpnc.consent.decision.outbox.InMemoryOutboxRepository;
@@ -142,5 +143,28 @@ public class DecisionConfiguration {
                 pollTimeoutMs,
                 autoOffsetReset,
                 enabled);
+    }
+
+    @Bean(initMethod = "start", destroyMethod = "close")
+    public RedisL2DecisionCache redisL2DecisionCache(
+            BoundedDecisionCache cache,
+            ObjectProvider<ObjectMapper> mapper,
+            Clock decisionClock,
+            @Value("${evpnc.storage.redis-url:}") String redisUrl,
+            @Value("${evpnc.decision.cache.l2.invalidation-channel:con:pdp:inv:v1}") String invalidationChannel,
+            @Value("${evpnc.decision.cache.l2.timeout-ms:250}") int timeoutMs,
+            @Value("${evpnc.decision.cache.max-ttl-seconds:900}") int maxTtlSeconds,
+            @Value("${evpnc.decision.cache.l2.enabled:false}") boolean enabled) {
+        RedisL2DecisionCache l2 = new RedisL2DecisionCache(
+                cache,
+                mapper.getIfAvailable(ObjectMapper::new),
+                redisUrl,
+                invalidationChannel,
+                timeoutMs,
+                maxTtlSeconds,
+                enabled,
+                decisionClock);
+        cache.attachL2(l2);
+        return l2;
     }
 }
