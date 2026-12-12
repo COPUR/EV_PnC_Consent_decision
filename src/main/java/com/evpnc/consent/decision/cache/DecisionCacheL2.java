@@ -5,6 +5,7 @@ import java.util.Collection;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 
 /**
  * Distributed L2 decision cache port paired with Pub/Sub local-L1 invalidation.
@@ -20,7 +21,11 @@ public interface DecisionCacheL2 {
             String purposeCode,
             Set<String> requestedCategories);
 
-    void put(DecisionResponse response);
+    default void put(DecisionResponse response) {
+        put(response, () -> true);
+    }
+
+    void put(DecisionResponse response, BooleanSupplier stillValid);
 
     void invalidateDriverHub(String tenantId, String driverRef, String hubId);
 
@@ -50,7 +55,7 @@ public interface DecisionCacheL2 {
         }
 
         @Override
-        public void put(DecisionResponse response) {
+        public void put(DecisionResponse response, BooleanSupplier stillValid) {
         }
 
         @Override

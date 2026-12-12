@@ -9,6 +9,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -17,6 +18,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.ObjectMapper;
@@ -39,9 +41,9 @@ class RedisL2DecisionCacheTest {
     }
 
     @Test
-    void l1MissHitsL2PromotesToL1HashesDriverKeysAndSkipsDenyOrExpired() {
+    void l1MissHitsL2PromotesToL1ScrubsPiiAndSkipsDenyOrExpired() {
         Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
-        InMemoryRedisBackend backend = new InMemoryRedisBackend(clock);
+        InMemoryRedisBackend backend = new InMemoryRedisBackend(() -> clock.instant());
         ObjectMapper om = new ObjectMapper();
 
         BoundedDecisionCache replicaAL1 = new BoundedDecisionCache(10, clock);
@@ -59,16 +61,18 @@ class RedisL2DecisionCacheTest {
         DecisionResponse allow = allowResponse(grantId, safeguardId, 60, NOW.plusSeconds(60));
         replicaAL1.put(allow);
 
-        // Keys must NEVER contain raw driverRef PII or raw data categories.
+        // Neither Redis keys nor stored JSON values may leak raw driverRef PII.
         assertThat(backend.storedKeys()).isNotEmpty();
         assertThat(backend.storedKeys()).noneMatch(k -> k.contains(DRIVER));
+        assertThat(backend.storedValues()).noneMatch(v -> v.contains(DRIVER));
 
-        // Replica B has empty L1 -> L1 miss hits L2 -> promotes into Replica B L1.
+        // Replica B has empty L1 -> L1 miss hits L2 -> restores driverRef and promotes into L1.
         assertThat(replicaBL1.size()).isZero();
         Optional<BoundedDecisionCache.CachedDecision> fromB = replicaBL1.get(
                 TENANT, DRIVER, HUB, PURPOSE, CATEGORIES);
         assertThat(fromB).isPresent();
         assertThat(fromB.get().response().grantId()).isEqualTo(grantId);
+        assertThat(fromB.get().response().driverRef()).isEqualTo(DRIVER);
         assertThat(replicaBL1.size()).isEqualTo(1);
 
         // DENY and already-expired ALLOW are never stored into L2.
@@ -84,19 +88,35 @@ class RedisL2DecisionCacheTest {
     }
 
     @Test
-    void crossReplicaPubSubEvictsL1WithoutSelfLoopAndEpochBumpCoversDroppedPubSub() {
-        Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
-        InMemoryRedisBackend backend = new InMemoryRedisBackend(clock);
+    void crossReplicaPubSubEvictsZeroPiiAndUniqueEpochTokensPreventExpiryCollision() {
+        AtomicReference<Instant> clockRef = new AtomicReference<>(NOW);
+        Clock mutableClock = new Clock() {
+            @Override
+            public ZoneOffset getZone() {
+                return ZoneOffset.UTC;
+            }
+
+            @Override
+            public Clock withZone(java.time.ZoneId zone) {
+                return this;
+            }
+
+            @Override
+            public Instant instant() {
+                return clockRef.get();
+            }
+        };
+        InMemoryRedisBackend backend = new InMemoryRedisBackend(clockRef::get);
         ObjectMapper om = new ObjectMapper();
 
-        BoundedDecisionCache replicaAL1 = new BoundedDecisionCache(10, clock);
+        BoundedDecisionCache replicaAL1 = new BoundedDecisionCache(10, mutableClock);
         RedisL2DecisionCache replicaAL2 = new RedisL2DecisionCache(
-                replicaAL1, om, "con:pdp:inv:v1", 900, "node-a", backend, clock, true);
+                replicaAL1, om, "con:pdp:inv:v1", 900, "node-a", backend, mutableClock, true);
         replicaAL1.attachL2(replicaAL2);
 
-        BoundedDecisionCache replicaBL1 = new BoundedDecisionCache(10, clock);
+        BoundedDecisionCache replicaBL1 = new BoundedDecisionCache(10, mutableClock);
         RedisL2DecisionCache replicaBL2 = new RedisL2DecisionCache(
-                replicaBL1, om, "con:pdp:inv:v1", 900, "node-b", backend, clock, true);
+                replicaBL1, om, "con:pdp:inv:v1", 900, "node-b", backend, mutableClock, true);
         replicaBL1.attachL2(replicaBL2);
 
         backend.subscribeConsumer("con:pdp:inv:v1", replicaAL2::onInvalidationMessage);
@@ -109,70 +129,123 @@ class RedisL2DecisionCacheTest {
         assertThat(replicaAL1.size()).isEqualTo(1);
         assertThat(replicaBL1.size()).isEqualTo(1);
 
-        // Replica B invalidates by purpose -> Pub/Sub immediately evicts Replica A's L1 without re-publishing.
+        // Replica B invalidates by purpose (with null/blank entries filtered) -> Pub/Sub carries zero PII.
         int publishesBefore = backend.publishCount();
-        replicaBL1.invalidateDriverPurposes(TENANT, DRIVER, Set.of(PURPOSE));
+        replicaBL1.invalidateDriverPurposes(TENANT, DRIVER, Arrays.asList(null, " ", PURPOSE));
+        assertThat(replicaBL2.errorCount()).isZero();
         assertThat(replicaBL1.size()).isZero();
         assertThat(replicaAL1.size()).isZero();
         assertThat(backend.publishCount()).isEqualTo(publishesBefore + 1);
+        assertThat(backend.publishedMessages()).noneMatch(msg -> msg.contains(DRIVER));
         assertThat(replicaBL1.get(TENANT, DRIVER, HUB, PURPOSE, CATEGORIES)).isEmpty();
 
-        // Populate again and simulate dropped Pub/Sub (Tier 3 at-most-once): epoch bump must still fail closed on L2.
+        // Populate again and simulate dropped Pub/Sub -> epoch token mismatch still fails closed.
         replicaAL1.put(allowResponse(grantId, safeguardId, 120, NOW.plusSeconds(120)));
         assertThat(replicaBL1.get(TENANT, DRIVER, HUB, PURPOSE, CATEGORIES)).isPresent();
         backend.dropNextPubSub(true);
         replicaBL1.invalidateGrant(grantId);
-        // Replica A's L1 was not cleared due to dropped Pub/Sub; remove L1 to simulate another pod / cold L1 read.
         replicaAL1.invalidateLocalGrant(grantId);
         assertThat(replicaAL1.get(TENANT, DRIVER, HUB, PURPOSE, CATEGORIES)).isEmpty();
 
-        // Test invalidateDriverHub & invalidateHub via Pub/Sub too.
+        // Finding 3 check: Revocation #1 at t=0, re-grant at t=100, epoch expires past epochTtlSeconds,
+        // Revocation #2 creates a brand new UUID epoch token so no 1==1 collision can ever occur.
+        replicaAL1.clear();
         backend.dropNextPubSub(false);
-        replicaAL1.put(allowResponse(grantId, safeguardId, 120, NOW.plusSeconds(120)));
+        replicaAL1.put(allowResponse(grantId, safeguardId, 900, NOW.plusSeconds(2500)));
+        replicaBL1.invalidateDriverHub(TENANT, DRIVER, HUB);
+        Instant futureReConsent = NOW.plusSeconds(100);
+        clockRef.set(futureReConsent);
+        replicaAL1.put(allowResponse(grantId, safeguardId, 900, futureReConsent.plusSeconds(2500)));
+        clockRef.set(futureReConsent.plusSeconds(replicaAL2.epochTtlSeconds() + 10));
+        backend.dropNextPubSub(true);
+        replicaBL1.invalidateDriverHub(TENANT, DRIVER, HUB);
+        replicaAL1.invalidateLocalDriverHub(TENANT, DRIVER, HUB);
+        assertThat(replicaAL1.get(TENANT, DRIVER, HUB, PURPOSE, CATEGORIES)).isEmpty();
+
+        // Test invalidateHub and clear via Pub/Sub.
+        backend.dropNextPubSub(false);
+        Instant t3 = futureReConsent.plusSeconds(replicaAL2.epochTtlSeconds() + 20);
+        clockRef.set(t3);
+        replicaAL1.put(allowResponse(grantId, safeguardId, 120, t3.plusSeconds(120)));
         assertThat(replicaBL1.get(TENANT, DRIVER, HUB, PURPOSE, CATEGORIES)).isPresent();
         replicaBL1.invalidateHub(TENANT, HUB);
         assertThat(replicaAL1.size()).isZero();
-        assertThat(replicaAL1.get(TENANT, DRIVER, HUB, PURPOSE, CATEGORIES)).isEmpty();
 
-        replicaAL1.put(allowResponse(grantId, safeguardId, 120, NOW.plusSeconds(120)));
+        replicaAL1.put(allowResponse(grantId, safeguardId, 120, t3.plusSeconds(120)));
         assertThat(replicaBL1.get(TENANT, DRIVER, HUB, PURPOSE, CATEGORIES)).isPresent();
-        replicaBL1.invalidateDriverHub(TENANT, DRIVER, HUB);
+        replicaBL1.clear();
         assertThat(replicaAL1.size()).isZero();
+        assertThat(replicaAL1.get(TENANT, DRIVER, HUB, PURPOSE, CATEGORIES)).isEmpty();
     }
 
     @Test
-    void degradesGracefullyOnRedisOutageAndDisabledLifecycleIsNoOp() {
+    void closesToctouRacesOnPutAndGetAndDegradesGracefullyOnOutage() {
         Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
-        BoundedDecisionCache l1 = new BoundedDecisionCache(10, clock);
-        RedisL2DecisionCache failingL2 = new RedisL2DecisionCache(
-                l1, new ObjectMapper(), "con:pdp:inv:v1", 900, "node-err", new FailingRedisBackend(), clock, true);
-        l1.attachL2(failingL2);
+        InMemoryRedisBackend backend = new InMemoryRedisBackend(() -> clock.instant());
+        ObjectMapper om = new ObjectMapper();
 
-        DecisionResponse allow = allowResponse(UUID.randomUUID(), UUID.randomUUID(), 60, NOW.plusSeconds(60));
-        l1.put(allow);
+        BoundedDecisionCache l1 = new BoundedDecisionCache(10, clock);
+        RedisL2DecisionCache l2 = new RedisL2DecisionCache(
+                l1, om, "con:pdp:inv:v1", 900, "node-race", backend, clock, true);
+        l1.attachL2(l2);
+
+        UUID grantId = UUID.randomUUID();
+        UUID safeguardId = UUID.randomUUID();
+        DecisionResponse allow = allowResponse(grantId, safeguardId, 60, NOW.plusSeconds(60));
+
+        // Finding 1: revocation during put()'s mget aborts L2 write so stale ALLOW is never persisted.
+        long expectedEpoch = l1.currentEpoch();
+        backend.onNextMget(() -> l1.invalidateGrant(grantId));
+        assertThat(l1.put(allow, expectedEpoch)).isTrue();
+        assertThat(l1.get(TENANT, DRIVER, HUB, PURPOSE, CATEGORIES)).isEmpty();
+
+        // Finding 1 (post-setex race): revocation right after setex deletes the stale key from Redis.
+        long epoch2 = l1.currentEpoch();
+        backend.onNextSetex(() -> l1.invalidateGrant(grantId));
+        assertThat(l1.put(allow, epoch2)).isTrue();
+        assertThat(l1.get(TENANT, DRIVER, HUB, PURPOSE, CATEGORIES)).isEmpty();
+
+        // Finding 2: if invalidation happens while l2.get() is in flight, get() must return Optional.empty().
+        assertThat(l1.put(allow, l1.currentEpoch())).isTrue();
+        l1.invalidateLocalGrant(grantId);
+        backend.onNextMget(() -> l1.invalidateLocalGrant(grantId));
+        assertThat(l1.get(TENANT, DRIVER, HUB, PURPOSE, CATEGORIES)).isEmpty();
+
+        // Redis outage degrades gracefully without throwing, plus disabled lifecycle + malformed Pub/Sub checks.
+        BoundedDecisionCache errL1 = new BoundedDecisionCache(10, clock);
+        RedisL2DecisionCache failingL2 = new RedisL2DecisionCache(
+                errL1, om, "con:pdp:inv:v1", 900, "node-err", new FailingRedisBackend(), clock, true);
+        errL1.attachL2(failingL2);
+        errL1.put(allow);
         assertThat(failingL2.errorCount()).isGreaterThanOrEqualTo(1L);
         assertThat(failingL2.get(TENANT, DRIVER, HUB, PURPOSE, CATEGORIES)).isEmpty();
-        l1.invalidateDriver(TENANT, DRIVER);
-        assertThat(l1.size()).isZero();
+        errL1.invalidateDriver(TENANT, DRIVER);
+        failingL2.onInvalidationMessage("{not-json");
+        failingL2.onInvalidationMessage("{\"originNodeId\":\"other\",\"scope\":\"UNKNOWN\"}");
+        assertThat(errL1.size()).isZero();
 
         RedisL2DecisionCache disabled = new RedisL2DecisionCache(
-                l1, new ObjectMapper(), "", "con:pdp:inv:v1", 250, 900, false, clock);
+                errL1, om, "", "con:pdp:inv:v1", 250, 900, false, clock);
         disabled.start();
         assertThat(disabled.isSubscriberRunning()).isFalse();
         assertThat(disabled.get(TENANT, DRIVER, HUB, PURPOSE, CATEGORIES)).isEmpty();
+        disabled.put(allow);
+        disabled.invalidateGrant(grantId);
         disabled.close();
     }
 
     private static final class InMemoryRedisBackend implements RedisL2DecisionCache.RedisBackend {
 
-        private final Clock clock;
+        private final java.util.function.Supplier<Instant> nowSupplier;
         private final Map<String, Entry> store = new ConcurrentHashMap<>();
         private final Map<String, List<Consumer<String>>> subscribers = new ConcurrentHashMap<>();
+        private final List<String> published = new CopyOnWriteArrayList<>();
         private final AtomicBoolean dropPubSub = new AtomicBoolean(false);
-        private int publishes;
+        private final AtomicReference<Runnable> nextMgetHook = new AtomicReference<>();
+        private final AtomicReference<Runnable> nextSetexHook = new AtomicReference<>();
 
-        InMemoryRedisBackend(Clock clock) {
-            this.clock = clock;
+        InMemoryRedisBackend(java.util.function.Supplier<Instant> nowSupplier) {
+            this.nowSupplier = nowSupplier;
         }
 
         void subscribeConsumer(String channel, Consumer<String> listener) {
@@ -183,17 +256,33 @@ class RedisL2DecisionCacheTest {
             dropPubSub.set(drop);
         }
 
+        void onNextMget(Runnable hook) {
+            nextMgetHook.set(hook);
+        }
+
+        void onNextSetex(Runnable hook) {
+            nextSetexHook.set(hook);
+        }
+
         int publishCount() {
-            return publishes;
+            return published.size();
+        }
+
+        List<String> publishedMessages() {
+            return List.copyOf(published);
         }
 
         List<String> storedKeys() {
             return new ArrayList<>(store.keySet());
         }
 
+        List<String> storedValues() {
+            return store.values().stream().map(Entry::value).toList();
+        }
+
         @Override
         public List<String> mget(List<String> keys) {
-            Instant now = clock.instant();
+            Instant now = nowSupplier.get();
             List<String> out = new ArrayList<>(keys.size());
             for (String key : keys) {
                 Entry entry = store.get(key);
@@ -204,12 +293,20 @@ class RedisL2DecisionCacheTest {
                     out.add(entry.value());
                 }
             }
+            Runnable hook = nextMgetHook.getAndSet(null);
+            if (hook != null) {
+                hook.run();
+            }
             return out;
         }
 
         @Override
         public void setex(String key, long ttlSeconds, String value) {
-            store.put(key, new Entry(value, clock.instant().plusSeconds(ttlSeconds)));
+            store.put(key, new Entry(value, nowSupplier.get().plusSeconds(ttlSeconds)));
+            Runnable hook = nextSetexHook.getAndSet(null);
+            if (hook != null) {
+                hook.run();
+            }
         }
 
         @Override
@@ -218,18 +315,8 @@ class RedisL2DecisionCacheTest {
         }
 
         @Override
-        public long incrWithTtl(String key, long ttlSeconds) {
-            Instant exp = clock.instant().plusSeconds(ttlSeconds);
-            Entry updated = store.compute(key, (ignored, existing) -> {
-                long next = (existing == null) ? 1L : Long.parseLong(existing.value()) + 1L;
-                return new Entry(Long.toString(next), exp);
-            });
-            return Long.parseLong(updated.value());
-        }
-
-        @Override
         public void publish(String channel, String message) {
-            publishes++;
+            published.add(message);
             if (dropPubSub.get()) {
                 return;
             }
@@ -256,11 +343,6 @@ class RedisL2DecisionCacheTest {
 
         @Override
         public void del(String key) {
-            throw new IllegalStateException("Redis connection timeout");
-        }
-
-        @Override
-        public long incrWithTtl(String key, long ttlSeconds) {
             throw new IllegalStateException("Redis connection timeout");
         }
 

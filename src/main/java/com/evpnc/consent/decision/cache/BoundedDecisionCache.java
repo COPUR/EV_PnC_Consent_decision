@@ -2,9 +2,13 @@ package com.evpnc.consent.decision.cache;
 
 import com.evpnc.consent.decision.model.DecisionOutcome;
 import com.evpnc.consent.decision.model.DecisionResponse;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Collection;
+import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Locale;
@@ -16,9 +20,12 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 
 /**
- * Thread-safe bounded LRU + TTL cache for ALLOW decisions with immediate revocation invalidation.
+ * Thread-safe bounded LRU + TTL cache for ALLOW decisions with immediate revocation invalidation
+ * and optional L2 Redis backing outside synchronized blocks.
  */
 public class BoundedDecisionCache {
+
+    private static final HexFormat HEX = HexFormat.of();
 
     private final int maxEntries;
     private final Clock clock;
@@ -65,8 +72,7 @@ public class BoundedDecisionCache {
         }
         Optional<CachedDecision> l2Hit = l2Cache.get(
                 tenantId, driverRef, hubId, purposeCode, requestedCategories);
-        if (l2Hit.isPresent()) {
-            putLocalIfEpoch(l2Hit.get().response(), preEpoch);
+        if (l2Hit.isPresent() && putLocalIfEpoch(l2Hit.get().response(), preEpoch)) {
             return l2Hit;
         }
         return Optional.empty();
@@ -92,21 +98,22 @@ public class BoundedDecisionCache {
     }
 
     public void put(DecisionResponse response) {
-        if (putLocal(response)) {
-            l2Cache.put(response);
+        long writeEpoch = putLocalAndGetEpoch(response);
+        if (writeEpoch >= 0L) {
+            l2Cache.put(response, () -> currentEpoch() == writeEpoch);
         }
     }
 
     public boolean put(DecisionResponse response, long expectedEpoch) {
         if (putLocalIfEpoch(response, expectedEpoch)) {
-            l2Cache.put(response);
+            l2Cache.put(response, () -> currentEpoch() == expectedEpoch);
             return true;
         }
         return false;
     }
 
-    private synchronized boolean putLocal(DecisionResponse response) {
-        return putInternal(response);
+    private synchronized long putLocalAndGetEpoch(DecisionResponse response) {
+        return putInternal(response) ? mutationEpoch : -1L;
     }
 
     private synchronized boolean putLocalIfEpoch(DecisionResponse response, long expectedEpoch) {
@@ -136,15 +143,22 @@ public class BoundedDecisionCache {
     }
 
     synchronized void invalidateLocalDriverHub(String tenantId, String driverRef, String hubId) {
+        invalidateLocalDriverHubByHash(tenantId, sha256Hex(normalizeTrim(driverRef)), hubId);
+    }
+
+    synchronized void invalidateLocalDriverHubByHash(String tenantId, String driverHash, String hubId) {
         mutationEpoch++;
+        if (driverHash == null || driverHash.isBlank()) {
+            return;
+        }
         String normTenant = normalizeLower(tenantId);
-        String normDriver = normalizeTrim(driverRef);
+        String normHash = normalizeTrim(driverHash);
         String normHub = normalizeLower(hubId);
         Iterator<Map.Entry<CacheKey, CacheEntry>> it = lruMap.entrySet().iterator();
         while (it.hasNext()) {
             CacheKey key = it.next().getKey();
             if (key.tenantId().equals(normTenant)
-                    && key.driverRef().equals(normDriver)
+                    && key.driverHash().equals(normHash)
                     && key.hubId().equals(normHub)) {
                 it.remove();
             }
@@ -163,12 +177,19 @@ public class BoundedDecisionCache {
             String tenantId,
             String driverRef,
             Collection<String> purposes) {
+        invalidateLocalDriverPurposesByHash(tenantId, sha256Hex(normalizeTrim(driverRef)), purposes);
+    }
+
+    synchronized void invalidateLocalDriverPurposesByHash(
+            String tenantId,
+            String driverHash,
+            Collection<String> purposes) {
         mutationEpoch++;
-        if (purposes == null || purposes.isEmpty()) {
+        if (driverHash == null || driverHash.isBlank() || purposes == null || purposes.isEmpty()) {
             return;
         }
         String normTenant = normalizeLower(tenantId);
-        String normDriver = normalizeTrim(driverRef);
+        String normHash = normalizeTrim(driverHash);
         Set<String> normPurposes = normalizeUpperSet(purposes);
         if (normPurposes.isEmpty()) {
             return;
@@ -177,7 +198,7 @@ public class BoundedDecisionCache {
         while (it.hasNext()) {
             CacheKey key = it.next().getKey();
             if (key.tenantId().equals(normTenant)
-                    && key.driverRef().equals(normDriver)
+                    && key.driverHash().equals(normHash)
                     && normPurposes.contains(key.purposeCode())) {
                 it.remove();
             }
@@ -190,13 +211,20 @@ public class BoundedDecisionCache {
     }
 
     synchronized void invalidateLocalDriver(String tenantId, String driverRef) {
+        invalidateLocalDriverByHash(tenantId, sha256Hex(normalizeTrim(driverRef)));
+    }
+
+    synchronized void invalidateLocalDriverByHash(String tenantId, String driverHash) {
         mutationEpoch++;
+        if (driverHash == null || driverHash.isBlank()) {
+            return;
+        }
         String normTenant = normalizeLower(tenantId);
-        String normDriver = normalizeTrim(driverRef);
+        String normHash = normalizeTrim(driverHash);
         Iterator<Map.Entry<CacheKey, CacheEntry>> it = lruMap.entrySet().iterator();
         while (it.hasNext()) {
             CacheKey key = it.next().getKey();
-            if (key.tenantId().equals(normTenant) && key.driverRef().equals(normDriver)) {
+            if (key.tenantId().equals(normTenant) && key.driverHash().equals(normHash)) {
                 it.remove();
             }
         }
@@ -257,6 +285,16 @@ public class BoundedDecisionCache {
         lruMap.clear();
     }
 
+    static String sha256Hex(String input) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest((input == null ? "" : input).getBytes(StandardCharsets.UTF_8));
+            return HEX.formatHex(digest);
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 unavailable", ex);
+        }
+    }
+
     private static String normalizeLower(String value) {
         return value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
     }
@@ -283,7 +321,7 @@ public class BoundedDecisionCache {
 
     private record CacheKey(
             String tenantId,
-            String driverRef,
+            String driverHash,
             String hubId,
             String purposeCode,
             Set<String> requestedCategories) {
@@ -296,7 +334,7 @@ public class BoundedDecisionCache {
                 Set<String> requestedCategories) {
             return new CacheKey(
                     normalizeLower(tenantId),
-                    normalizeTrim(driverRef),
+                    sha256Hex(normalizeTrim(driverRef)),
                     normalizeLower(hubId),
                     normalizeUpper(purposeCode),
                     normalizeUpperSet(requestedCategories));
