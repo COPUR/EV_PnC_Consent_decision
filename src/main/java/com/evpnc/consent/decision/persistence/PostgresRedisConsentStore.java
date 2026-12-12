@@ -246,6 +246,10 @@ public class PostgresRedisConsentStore {
         Objects.requireNonNull(record, "record must not be null");
         GrantProjection incoming = Objects.requireNonNull(record.projection(), "projection must not be null");
         Instant effectiveGrantedAt = incoming.grantedAt() == null ? incoming.updatedAt() : incoming.grantedAt();
+        GrantRecord existing = grantRecords.get(incoming.grantId());
+        if (existing != null && !existing.projection().tenantId().equals(incoming.tenantId())) {
+            throw new IllegalArgumentException("grantId belongs to another tenant");
+        }
 
         if (!databaseUrl.isBlank()) {
             String sql = "INSERT INTO consent_grants ("
@@ -291,11 +295,13 @@ public class PostgresRedisConsentStore {
             }
         }
 
-        if (incoming.status() == GrantStatus.REVOKED) {
-            persistRedisRevocationMarker(incoming);
-        }
-
         GrantProjection storedProj = readModelStore.upsertGrant(incoming);
+        if (storedProj != incoming && existing != null) {
+            return existing;
+        }
+        if (storedProj.status() == GrantStatus.REVOKED) {
+            persistRedisRevocationMarker(storedProj);
+        }
         GrantRecord stored = new GrantRecord(
                 storedProj,
                 record.mandateId(),
