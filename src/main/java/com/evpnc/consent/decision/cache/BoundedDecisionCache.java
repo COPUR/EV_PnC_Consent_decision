@@ -24,6 +24,7 @@ public class BoundedDecisionCache {
     private final Clock clock;
     private final Map<CacheKey, CacheEntry> lruMap;
     private long mutationEpoch;
+    private volatile DecisionCacheL2 l2Cache = DecisionCacheL2.NO_OP;
 
     public BoundedDecisionCache(int maxEntries, Clock clock) {
         if (maxEntries < 1) {
@@ -39,11 +40,39 @@ public class BoundedDecisionCache {
         };
     }
 
+    public void attachL2(DecisionCacheL2 l2Cache) {
+        this.l2Cache = Objects.requireNonNull(l2Cache, "l2Cache must not be null");
+    }
+
     public synchronized long currentEpoch() {
         return mutationEpoch;
     }
 
-    public synchronized Optional<CachedDecision> get(
+    public Optional<CachedDecision> get(
+            String tenantId,
+            String driverRef,
+            String hubId,
+            String purposeCode,
+            Set<String> requestedCategories) {
+        long preEpoch;
+        Optional<CachedDecision> localHit;
+        synchronized (this) {
+            preEpoch = mutationEpoch;
+            localHit = getLocal(tenantId, driverRef, hubId, purposeCode, requestedCategories);
+        }
+        if (localHit.isPresent()) {
+            return localHit;
+        }
+        Optional<CachedDecision> l2Hit = l2Cache.get(
+                tenantId, driverRef, hubId, purposeCode, requestedCategories);
+        if (l2Hit.isPresent()) {
+            putLocalIfEpoch(l2Hit.get().response(), preEpoch);
+            return l2Hit;
+        }
+        return Optional.empty();
+    }
+
+    private synchronized Optional<CachedDecision> getLocal(
             String tenantId,
             String driverRef,
             String hubId,
@@ -62,11 +91,25 @@ public class BoundedDecisionCache {
         return Optional.of(new CachedDecision(entry.response(), entry.expiresAt()));
     }
 
-    public synchronized void put(DecisionResponse response) {
-        putInternal(response);
+    public void put(DecisionResponse response) {
+        if (putLocal(response)) {
+            l2Cache.put(response);
+        }
     }
 
-    public synchronized boolean put(DecisionResponse response, long expectedEpoch) {
+    public boolean put(DecisionResponse response, long expectedEpoch) {
+        if (putLocalIfEpoch(response, expectedEpoch)) {
+            l2Cache.put(response);
+            return true;
+        }
+        return false;
+    }
+
+    private synchronized boolean putLocal(DecisionResponse response) {
+        return putInternal(response);
+    }
+
+    private synchronized boolean putLocalIfEpoch(DecisionResponse response, long expectedEpoch) {
         if (expectedEpoch != mutationEpoch) {
             return false;
         }
@@ -87,7 +130,12 @@ public class BoundedDecisionCache {
         return true;
     }
 
-    public synchronized void invalidateDriverHub(String tenantId, String driverRef, String hubId) {
+    public void invalidateDriverHub(String tenantId, String driverRef, String hubId) {
+        invalidateLocalDriverHub(tenantId, driverRef, hubId);
+        l2Cache.invalidateDriverHub(tenantId, driverRef, hubId);
+    }
+
+    synchronized void invalidateLocalDriverHub(String tenantId, String driverRef, String hubId) {
         mutationEpoch++;
         String normTenant = normalizeLower(tenantId);
         String normDriver = normalizeTrim(driverRef);
@@ -103,7 +151,15 @@ public class BoundedDecisionCache {
         }
     }
 
-    public synchronized void invalidateDriverPurposes(
+    public void invalidateDriverPurposes(
+            String tenantId,
+            String driverRef,
+            Collection<String> purposes) {
+        invalidateLocalDriverPurposes(tenantId, driverRef, purposes);
+        l2Cache.invalidateDriverPurposes(tenantId, driverRef, purposes);
+    }
+
+    synchronized void invalidateLocalDriverPurposes(
             String tenantId,
             String driverRef,
             Collection<String> purposes) {
@@ -128,7 +184,12 @@ public class BoundedDecisionCache {
         }
     }
 
-    public synchronized void invalidateDriver(String tenantId, String driverRef) {
+    public void invalidateDriver(String tenantId, String driverRef) {
+        invalidateLocalDriver(tenantId, driverRef);
+        l2Cache.invalidateDriver(tenantId, driverRef);
+    }
+
+    synchronized void invalidateLocalDriver(String tenantId, String driverRef) {
         mutationEpoch++;
         String normTenant = normalizeLower(tenantId);
         String normDriver = normalizeTrim(driverRef);
@@ -141,7 +202,12 @@ public class BoundedDecisionCache {
         }
     }
 
-    public synchronized void invalidateGrant(UUID grantId) {
+    public void invalidateGrant(UUID grantId) {
+        invalidateLocalGrant(grantId);
+        l2Cache.invalidateGrant(grantId);
+    }
+
+    synchronized void invalidateLocalGrant(UUID grantId) {
         mutationEpoch++;
         if (grantId == null) {
             return;
@@ -155,11 +221,16 @@ public class BoundedDecisionCache {
         }
     }
 
-    public synchronized void invalidateGrantId(UUID grantId) {
+    public void invalidateGrantId(UUID grantId) {
         invalidateGrant(grantId);
     }
 
-    public synchronized void invalidateHub(String tenantId, String hubId) {
+    public void invalidateHub(String tenantId, String hubId) {
+        invalidateLocalHub(tenantId, hubId);
+        l2Cache.invalidateHub(tenantId, hubId);
+    }
+
+    synchronized void invalidateLocalHub(String tenantId, String hubId) {
         mutationEpoch++;
         String normTenant = normalizeLower(tenantId);
         String normHub = normalizeLower(hubId);
@@ -176,7 +247,12 @@ public class BoundedDecisionCache {
         return lruMap.size();
     }
 
-    public synchronized void clear() {
+    public void clear() {
+        clearLocal();
+        l2Cache.clear();
+    }
+
+    synchronized void clearLocal() {
         mutationEpoch++;
         lruMap.clear();
     }
