@@ -14,6 +14,8 @@ import com.evpnc.consent.decision.outbox.PostgresOutboxRepository;
 import com.evpnc.consent.decision.persistence.PostgresRedisConsentStore;
 import com.evpnc.consent.decision.projection.ConsentReadModelStore;
 import com.evpnc.consent.decision.service.ConsentDecisionService;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Clock;
 import java.util.Arrays;
 import java.util.List;
@@ -97,12 +99,22 @@ public class DecisionConfiguration {
     }
 
     @Bean
+    public DecisionSloConfig decisionSloConfig(
+            @Value("${evpnc.decision.cache.enabled:true}") boolean cacheEnabled,
+            @Value("${evpnc.decision.slo.p95-budget-ms:50}") double p95BudgetMs,
+            @Value("${evpnc.decision.slo.min-throughput-rps:1000}") int minThroughputRps) {
+        return new DecisionSloConfig(cacheEnabled, p95BudgetMs, minThroughputRps);
+    }
+
+    @Bean
     public ConsentDecisionService consentDecisionService(
             ConsentReadModelStore readModelStore,
             BoundedDecisionCache cache,
             AsyncDecisionAuditSink auditSink,
             Clock decisionClock,
             ObjectProvider<PostgresRedisConsentStore> consentStoreProvider,
+            ObjectProvider<MeterRegistry> meterRegistryProvider,
+            DecisionSloConfig sloConfig,
             @Value("${evpnc.decision.cache.default-ttl-seconds:60}") int defaultTtlSeconds,
             @Value("${evpnc.decision.cache.max-ttl-seconds:900}") int maxTtlSeconds) {
         PostgresRedisConsentStore store = consentStoreProvider.getIfAvailable();
@@ -118,7 +130,9 @@ public class DecisionConfiguration {
                 decisionClock,
                 defaultTtlSeconds,
                 maxTtlSeconds,
-                markerLookup);
+                markerLookup,
+                sloConfig.cacheEnabled(),
+                meterRegistryProvider.getIfAvailable(SimpleMeterRegistry::new));
     }
 
     @Bean(initMethod = "start", destroyMethod = "close")
