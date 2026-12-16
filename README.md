@@ -33,6 +33,12 @@ Part of the **EV Owners Roaming Consent** project: a central, neutral consent re
 
 Owning squad: **CON Consent** (`consent-agent`, Kaneo board `CON`) · Visibility: public · Wave 1.
 
+## DORA Baseline
+
+- First merged PR: `#2` (`2026-10-27T20:44:26Z`, `Add CI auditor workflow and .gitleaks.toml`)
+- Latest merged PR recorded at baseline: `#19` (`2026-12-16T02:15:38Z`, `CON-13`)
+- Merged PR count: `13` over `49.23` days (`1.85` merges/week; first PR lead time `34.12h`, median lead time `0.16h`)
+
 ## License
 
 Apache-2.0
