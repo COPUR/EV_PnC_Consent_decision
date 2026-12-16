@@ -11,6 +11,10 @@ import com.evpnc.consent.decision.model.GrantStatus;
 import com.evpnc.consent.decision.model.SafeguardProjection;
 import com.evpnc.consent.decision.model.SafeguardStatus;
 import com.evpnc.consent.decision.projection.ConsentReadModelStore;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -19,6 +23,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 /**
@@ -28,6 +33,16 @@ import java.util.stream.Collectors;
 public class ConsentDecisionService {
 
     public static final String POLICY_VERSION = "v1.0.0";
+    public static final String METRIC_EVALUATE_LATENCY = "evpnc.decision.evaluate.latency";
+    public static final String METRIC_CACHE_HIT = "evpnc.decision.cache.hit";
+    public static final String METRIC_CACHE_MISS = "evpnc.decision.cache.miss";
+    public static final String METRIC_CACHE_BYPASS = "evpnc.decision.cache.bypass";
+    public static final String METRIC_FAIL_CLOSED = "evpnc.decision.fail_closed";
+    public static final String METRIC_READ_MODEL_LOOKUPS = "evpnc.decision.read_model.lookups";
+
+    private static final String CACHE_HIT = "hit";
+    private static final String CACHE_MISS = "miss";
+    private static final String CACHE_BYPASS = "bypass";
 
     private final ConsentReadModelStore readModelStore;
     private final BoundedDecisionCache cache;
@@ -36,6 +51,17 @@ public class ConsentDecisionService {
     private final int defaultTtlSeconds;
     private final int maxTtlSeconds;
     private final RevocationMarkerLookup revocationMarkerLookup;
+    private final boolean cacheEnabled;
+    private final MeterRegistry meterRegistry;
+    private final Counter cacheHitCounter;
+    private final Counter cacheMissCounter;
+    private final Counter cacheBypassCounter;
+    private final Counter readModelLookupsCounter;
+    private final Timer allowHitTimer;
+    private final Timer allowMissTimer;
+    private final Timer allowBypassTimer;
+    private final Timer denyMissTimer;
+    private final Timer denyBypassTimer;
 
     public ConsentDecisionService(
             ConsentReadModelStore readModelStore,
@@ -45,7 +71,7 @@ public class ConsentDecisionService {
             int defaultTtlSeconds,
             int maxTtlSeconds) {
         this(readModelStore, cache, auditSink, clock, defaultTtlSeconds, maxTtlSeconds,
-                (t, d, p) -> Optional.empty());
+                (t, d, p) -> Optional.empty(), true, new SimpleMeterRegistry());
     }
 
     public ConsentDecisionService(
@@ -56,6 +82,20 @@ public class ConsentDecisionService {
             int defaultTtlSeconds,
             int maxTtlSeconds,
             RevocationMarkerLookup revocationMarkerLookup) {
+        this(readModelStore, cache, auditSink, clock, defaultTtlSeconds, maxTtlSeconds,
+                revocationMarkerLookup, true, new SimpleMeterRegistry());
+    }
+
+    public ConsentDecisionService(
+            ConsentReadModelStore readModelStore,
+            BoundedDecisionCache cache,
+            DecisionAuditSink auditSink,
+            Clock clock,
+            int defaultTtlSeconds,
+            int maxTtlSeconds,
+            RevocationMarkerLookup revocationMarkerLookup,
+            boolean cacheEnabled,
+            MeterRegistry meterRegistry) {
         this.readModelStore = Objects.requireNonNull(readModelStore, "readModelStore must not be null");
         this.cache = Objects.requireNonNull(cache, "cache must not be null");
         this.auditSink = Objects.requireNonNull(auditSink, "auditSink must not be null");
@@ -65,6 +105,37 @@ public class ConsentDecisionService {
         this.revocationMarkerLookup = revocationMarkerLookup != null
                 ? revocationMarkerLookup
                 : (t, d, p) -> Optional.empty();
+        this.cacheEnabled = cacheEnabled;
+        this.meterRegistry = meterRegistry != null ? meterRegistry : new SimpleMeterRegistry();
+        this.cacheHitCounter = Counter.builder(METRIC_CACHE_HIT)
+                .description("Number of PDP evaluations satisfied from decision cache")
+                .register(this.meterRegistry);
+        this.cacheMissCounter = Counter.builder(METRIC_CACHE_MISS)
+                .description("Number of PDP evaluations missing decision cache")
+                .register(this.meterRegistry);
+        this.cacheBypassCounter = Counter.builder(METRIC_CACHE_BYPASS)
+                .description("Number of PDP evaluations bypassing cache via kill-switch")
+                .register(this.meterRegistry);
+        this.readModelLookupsCounter = Counter.builder(METRIC_READ_MODEL_LOOKUPS)
+                .description("Number of PDP evaluations querying the consent read-model store")
+                .register(this.meterRegistry);
+        this.allowHitTimer = registerLatencyTimer(DecisionOutcome.ALLOW, CACHE_HIT);
+        this.allowMissTimer = registerLatencyTimer(DecisionOutcome.ALLOW, CACHE_MISS);
+        this.allowBypassTimer = registerLatencyTimer(DecisionOutcome.ALLOW, CACHE_BYPASS);
+        this.denyMissTimer = registerLatencyTimer(DecisionOutcome.DENY, CACHE_MISS);
+        this.denyBypassTimer = registerLatencyTimer(DecisionOutcome.DENY, CACHE_BYPASS);
+    }
+
+    public boolean isCacheEnabled() {
+        return cacheEnabled;
+    }
+
+    private Timer registerLatencyTimer(DecisionOutcome outcome, String cacheMode) {
+        return Timer.builder(METRIC_EVALUATE_LATENCY)
+                .description("Roaming PDP decision evaluation latency")
+                .tag("outcome", outcome.name())
+                .tag("cache", cacheMode)
+                .register(this.meterRegistry);
     }
 
     public DecisionResponse evaluate(EvaluateCommand command) {
@@ -78,10 +149,12 @@ public class ConsentDecisionService {
                 ? UUID.randomUUID().toString()
                 : command.correlationId().trim();
 
+        long startNanos = System.nanoTime();
         Instant now = clock.instant();
         DecisionResponse response;
+        String cacheMode = cacheEnabled ? CACHE_MISS : CACHE_BYPASS;
         try {
-            response = evaluateInternal(
+            EvaluationOutcome evaluated = evaluateInternal(
                     tenantId,
                     driverRef,
                     hubId,
@@ -89,6 +162,8 @@ public class ConsentDecisionService {
                     requestedCategories,
                     correlationId,
                     now);
+            response = evaluated.response();
+            cacheMode = evaluated.cacheMode();
         } catch (RuntimeException ex) {
             response = deny(
                     tenantId,
@@ -104,11 +179,31 @@ public class ConsentDecisionService {
                     now);
         }
 
+        recordMetrics(response, cacheMode, System.nanoTime() - startNanos);
         auditSink.publishAsync(DecisionLoggedEvent.fromDecision(response, command.traceparent()));
         return response;
     }
 
-    private DecisionResponse evaluateInternal(
+    private void recordMetrics(DecisionResponse response, String cacheMode, long elapsedNanos) {
+        if (response.failClosed()) {
+            meterRegistry.counter(METRIC_FAIL_CLOSED, "reason", response.reasonCode().name()).increment();
+        }
+        Timer timer;
+        if (response.outcome() == DecisionOutcome.ALLOW) {
+            if (CACHE_HIT.equals(cacheMode)) {
+                timer = allowHitTimer;
+            } else if (CACHE_BYPASS.equals(cacheMode)) {
+                timer = allowBypassTimer;
+            } else {
+                timer = allowMissTimer;
+            }
+        } else {
+            timer = CACHE_BYPASS.equals(cacheMode) ? denyBypassTimer : denyMissTimer;
+        }
+        timer.record(elapsedNanos, TimeUnit.NANOSECONDS);
+    }
+
+    private EvaluationOutcome evaluateInternal(
             String tenantId,
             String driverRef,
             String hubId,
@@ -116,37 +211,45 @@ public class ConsentDecisionService {
             Set<String> requestedCategories,
             String correlationId,
             Instant now) {
-        Optional<BoundedDecisionCache.CachedDecision> cached = cache.get(
-                tenantId,
-                driverRef,
-                hubId,
-                purposeCode,
-                requestedCategories);
-        if (cached.isPresent()) {
-            DecisionResponse hit = cached.get().response();
-            int remaining = (int) Math.max(1L, Duration.between(now, cached.get().expiresAt()).toSeconds());
-            return new DecisionResponse(
-                    UUID.randomUUID(),
-                    hit.tenantId(),
-                    hit.driverRef(),
-                    hit.hubId(),
-                    hit.purposeCode(),
-                    hit.requestedDataCategories(),
-                    DecisionOutcome.ALLOW,
-                    DecisionReasonCode.GRANT_AND_SAFEGUARD_VALID,
-                    hit.reasonDetail(),
-                    Math.min(hit.ttlSeconds(), remaining),
-                    false,
-                    true,
-                    now,
-                    cached.get().expiresAt(),
-                    hit.grantId(),
-                    hit.safeguardId(),
-                    POLICY_VERSION,
-                    correlationId);
+        if (cacheEnabled) {
+            Optional<BoundedDecisionCache.CachedDecision> cached = cache.get(
+                    tenantId,
+                    driverRef,
+                    hubId,
+                    purposeCode,
+                    requestedCategories);
+            if (cached.isPresent()) {
+                cacheHitCounter.increment();
+                DecisionResponse hit = cached.get().response();
+                int remaining = (int) Math.max(1L, Duration.between(now, cached.get().expiresAt()).toSeconds());
+                return new EvaluationOutcome(new DecisionResponse(
+                        UUID.randomUUID(),
+                        hit.tenantId(),
+                        hit.driverRef(),
+                        hit.hubId(),
+                        hit.purposeCode(),
+                        hit.requestedDataCategories(),
+                        DecisionOutcome.ALLOW,
+                        DecisionReasonCode.GRANT_AND_SAFEGUARD_VALID,
+                        hit.reasonDetail(),
+                        Math.min(hit.ttlSeconds(), remaining),
+                        false,
+                        true,
+                        now,
+                        cached.get().expiresAt(),
+                        hit.grantId(),
+                        hit.safeguardId(),
+                        POLICY_VERSION,
+                        correlationId), CACHE_HIT);
+            }
+            cacheMissCounter.increment();
+        } else {
+            cacheBypassCounter.increment();
         }
 
-        long startEpoch = cache.currentEpoch();
+        String missMode = cacheEnabled ? CACHE_MISS : CACHE_BYPASS;
+        readModelLookupsCounter.increment();
+        long startEpoch = cacheEnabled ? cache.currentEpoch() : 0L;
         Optional<GrantProjection> maybeGrant = readModelStore.findLatestGrant(
                 tenantId,
                 driverRef,
@@ -155,7 +258,7 @@ public class ConsentDecisionService {
         RevocationContext revCtx = resolveRevocation(tenantId, driverRef, purposeCode);
         if (maybeGrant.isEmpty()) {
             if (revCtx != null) {
-                return deny(
+                return new EvaluationOutcome(deny(
                         tenantId,
                         driverRef,
                         hubId,
@@ -166,7 +269,7 @@ public class ConsentDecisionService {
                         revCtx.grantId(),
                         revCtx.safeguardId(),
                         correlationId,
-                        now);
+                        now), missMode);
             }
             boolean otherPurpose = readModelStore.hasOtherActivePurposeGrant(
                     tenantId,
@@ -180,7 +283,7 @@ public class ConsentDecisionService {
             String detail = otherPurpose
                     ? "Driver has no consent grant for purpose: " + purposeCode
                     : "No active consent grant found for driver, hub, and purpose";
-            return deny(
+            return new EvaluationOutcome(deny(
                     tenantId,
                     driverRef,
                     hubId,
@@ -191,12 +294,12 @@ public class ConsentDecisionService {
                     null,
                     null,
                     correlationId,
-                    now);
+                    now), missMode);
         }
 
         GrantProjection grant = maybeGrant.get();
         if (grant.status() == GrantStatus.REVOKED) {
-            return deny(
+            return new EvaluationOutcome(deny(
                     tenantId,
                     driverRef,
                     hubId,
@@ -207,10 +310,10 @@ public class ConsentDecisionService {
                     grant.grantId(),
                     grant.safeguardId(),
                     correlationId,
-                    now);
+                    now), missMode);
         }
         if (revCtx != null && ConsentReadModelStore.isGrantSuperseded(grant, revCtx.grantId(), revCtx.revokedAt())) {
-            return deny(
+            return new EvaluationOutcome(deny(
                     tenantId,
                     driverRef,
                     hubId,
@@ -221,10 +324,10 @@ public class ConsentDecisionService {
                     revCtx.grantId() != null ? revCtx.grantId() : grant.grantId(),
                     grant.safeguardId(),
                     correlationId,
-                    now);
+                    now), missMode);
         }
         if (grant.status() == GrantStatus.EXPIRED || grant.isExpiredAt(now)) {
-            return deny(
+            return new EvaluationOutcome(deny(
                     tenantId,
                     driverRef,
                     hubId,
@@ -235,13 +338,13 @@ public class ConsentDecisionService {
                     grant.grantId(),
                     grant.safeguardId(),
                     correlationId,
-                    now);
+                    now), missMode);
         }
 
         // RC-GATE-003: every requested category must be covered by the active grant.
         for (String category : requestedCategories) {
             if (!grant.dataCategories().contains(category)) {
-                return deny(
+                return new EvaluationOutcome(deny(
                         tenantId,
                         driverRef,
                         hubId,
@@ -252,7 +355,7 @@ public class ConsentDecisionService {
                         grant.grantId(),
                         grant.safeguardId(),
                         correlationId,
-                        now);
+                        now), missMode);
             }
         }
 
@@ -262,7 +365,7 @@ public class ConsentDecisionService {
                 hubId,
                 grant.safeguardId());
         if (maybeSafeguard.isEmpty()) {
-            return deny(
+            return new EvaluationOutcome(deny(
                     tenantId,
                     driverRef,
                     hubId,
@@ -273,12 +376,12 @@ public class ConsentDecisionService {
                     grant.grantId(),
                     null,
                     correlationId,
-                    now);
+                    now), missMode);
         }
         SafeguardProjection safeguard = maybeSafeguard.get();
         if (!safeguard.isValidAt(now)) {
             DecisionReasonCode reason = mapSafeguardFailureReason(safeguard, now);
-            return deny(
+            return new EvaluationOutcome(deny(
                     tenantId,
                     driverRef,
                     hubId,
@@ -289,7 +392,7 @@ public class ConsentDecisionService {
                     grant.grantId(),
                     safeguard.safeguardId(),
                     correlationId,
-                    now);
+                    now), missMode);
         }
 
         int ttlSeconds = computeBoundedTtl(now, grant, safeguard);
@@ -312,30 +415,32 @@ public class ConsentDecisionService {
                 safeguard.safeguardId(),
                 POLICY_VERSION,
                 correlationId);
-        boolean cachedOk = cache.put(allowed, startEpoch);
-        if (!cachedOk) {
-            Optional<GrantProjection> latestAfter = readModelStore.findLatestGrant(
-                    tenantId, driverRef, hubId, purposeCode);
-            RevocationContext revAfter = resolveRevocation(tenantId, driverRef, purposeCode);
-            if ((latestAfter.isPresent() && latestAfter.get().status() == GrantStatus.REVOKED)
-                    || (revAfter != null && ConsentReadModelStore.isGrantSuperseded(
-                            grant, revAfter.grantId(), revAfter.revokedAt()))) {
-                UUID revGrantId = revAfter != null ? revAfter.grantId() : grant.grantId();
-                return deny(
-                        tenantId,
-                        driverRef,
-                        hubId,
-                        purposeCode,
-                        requestedCategories,
-                        DecisionReasonCode.GRANT_REVOKED,
-                        "Consent grant was revoked",
-                        revGrantId,
-                        grant.safeguardId(),
-                        correlationId,
-                        now);
+        if (cacheEnabled) {
+            boolean cachedOk = cache.put(allowed, startEpoch);
+            if (!cachedOk) {
+                Optional<GrantProjection> latestAfter = readModelStore.findLatestGrant(
+                        tenantId, driverRef, hubId, purposeCode);
+                RevocationContext revAfter = resolveRevocation(tenantId, driverRef, purposeCode);
+                if ((latestAfter.isPresent() && latestAfter.get().status() == GrantStatus.REVOKED)
+                        || (revAfter != null && ConsentReadModelStore.isGrantSuperseded(
+                                grant, revAfter.grantId(), revAfter.revokedAt()))) {
+                    UUID revGrantId = revAfter != null ? revAfter.grantId() : grant.grantId();
+                    return new EvaluationOutcome(deny(
+                            tenantId,
+                            driverRef,
+                            hubId,
+                            purposeCode,
+                            requestedCategories,
+                            DecisionReasonCode.GRANT_REVOKED,
+                            "Consent grant was revoked",
+                            revGrantId,
+                            grant.safeguardId(),
+                            correlationId,
+                            now), missMode);
+                }
             }
         }
-        return allowed;
+        return new EvaluationOutcome(allowed, missMode);
     }
 
     private RevocationContext resolveRevocation(String tenantId, String driverRef, String purposeCode) {
@@ -461,6 +566,9 @@ public class ConsentDecisionService {
     }
 
     private record RevocationContext(UUID grantId, Instant revokedAt, UUID safeguardId) {
+    }
+
+    private record EvaluationOutcome(DecisionResponse response, String cacheMode) {
     }
 
     /**

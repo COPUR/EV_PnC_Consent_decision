@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.evpnc.consent.decision.audit.AsyncDecisionAuditSink;
 import com.evpnc.consent.decision.cache.BoundedDecisionCache;
+import com.evpnc.consent.decision.config.DecisionSloConfig;
 import com.evpnc.consent.decision.model.DecisionLoggedEvent;
 import com.evpnc.consent.decision.model.DecisionOutcome;
 import com.evpnc.consent.decision.model.DecisionReasonCode;
@@ -14,6 +15,7 @@ import com.evpnc.consent.decision.model.GrantStatus;
 import com.evpnc.consent.decision.model.SafeguardProjection;
 import com.evpnc.consent.decision.model.SafeguardStatus;
 import com.evpnc.consent.decision.projection.ConsentReadModelStore;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -297,6 +299,91 @@ class ConsentDecisionServiceTest {
         assertThat(failedClosed.outcome()).isEqualTo(DecisionOutcome.DENY);
         assertThat(failedClosed.reasonCode()).isEqualTo(DecisionReasonCode.PDP_UNAVAILABLE_FAIL_CLOSED);
         assertThat(failedClosed.failClosed()).isTrue();
+    }
+
+    @Test
+    void cacheKillSwitchBypassesCacheAndRecordsBypassAndFailClosedMetrics() {
+        UUID safeguardId = UUID.randomUUID();
+        UUID grantId = UUID.randomUUID();
+        store.upsertSafeguard(activeSafeguard(safeguardId, 1, clock.instant().plusSeconds(3600)));
+        store.upsertGrant(activeGrant(grantId, 1, safeguardId, Set.of("TOKEN_UID"),
+                clock.instant().plusSeconds(3600)));
+
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        AtomicBoolean failLookup = new AtomicBoolean(false);
+        ConsentDecisionService bypassService = new ConsentDecisionService(
+                store,
+                cache,
+                auditSink,
+                clock,
+                60,
+                900,
+                (t, d, p) -> {
+                    if (failLookup.get()) {
+                        throw new IllegalStateException("downstream timeout");
+                    }
+                    return Optional.empty();
+                },
+                false,
+                registry);
+
+        assertThat(bypassService.isCacheEnabled()).isFalse();
+
+        DecisionResponse first = bypassService.evaluate(new ConsentDecisionService.EvaluateCommand(
+                TENANT, DRIVER, HUB, PURPOSE, Set.of("TOKEN_UID"), "corr-bypass-1", null));
+        DecisionResponse second = bypassService.evaluate(new ConsentDecisionService.EvaluateCommand(
+                TENANT, DRIVER, HUB, PURPOSE, Set.of("TOKEN_UID"), "corr-bypass-2", null));
+
+        assertThat(first.outcome()).isEqualTo(DecisionOutcome.ALLOW);
+        assertThat(first.cacheHit()).isFalse();
+        assertThat(second.outcome()).isEqualTo(DecisionOutcome.ALLOW);
+        assertThat(second.cacheHit()).isFalse();
+        assertThat(cache.size()).isZero();
+
+        failLookup.set(true);
+        DecisionResponse failed = bypassService.evaluate(new ConsentDecisionService.EvaluateCommand(
+                TENANT, DRIVER, HUB, PURPOSE, Set.of("TOKEN_UID"), "corr-bypass-3", null));
+        assertThat(failed.outcome()).isEqualTo(DecisionOutcome.DENY);
+        assertThat(failed.failClosed()).isTrue();
+        assertThat(failed.reasonCode()).isEqualTo(DecisionReasonCode.PDP_UNAVAILABLE_FAIL_CLOSED);
+
+        assertThat(registry.get(ConsentDecisionService.METRIC_CACHE_BYPASS).counter().count())
+                .isEqualTo(3.0d);
+        assertThat(registry.get(ConsentDecisionService.METRIC_CACHE_HIT).counter().count())
+                .isZero();
+        assertThat(registry.get(ConsentDecisionService.METRIC_READ_MODEL_LOOKUPS).counter().count())
+                .isEqualTo(3.0d);
+        assertThat(registry.get(ConsentDecisionService.METRIC_FAIL_CLOSED)
+                .tag("reason", DecisionReasonCode.PDP_UNAVAILABLE_FAIL_CLOSED.name())
+                .counter()
+                .count()).isEqualTo(1.0d);
+        assertThat(registry.get(ConsentDecisionService.METRIC_EVALUATE_LATENCY)
+                .tag("outcome", "ALLOW")
+                .tag("cache", "bypass")
+                .timer()
+                .count()).isEqualTo(2L);
+        assertThat(registry.get(ConsentDecisionService.METRIC_EVALUATE_LATENCY)
+                .tag("outcome", "DENY")
+                .tag("cache", "bypass")
+                .timer()
+                .count()).isEqualTo(1L);
+    }
+
+    @Test
+    void decisionSloConfigValidatesPositiveBudgets() {
+        DecisionSloConfig valid = new DecisionSloConfig(true, 50.0d, 1000);
+        assertThat(valid.cacheEnabled()).isTrue();
+        assertThat(valid.p95BudgetMs()).isEqualTo(50.0d);
+        assertThat(valid.minThroughputRps()).isEqualTo(1000);
+
+        assertThatThrownBy(() -> new DecisionSloConfig(true, 0.0d, 1000))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new DecisionSloConfig(true, Double.NaN, 1000))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new DecisionSloConfig(true, Double.POSITIVE_INFINITY, 1000))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new DecisionSloConfig(true, 50.0d, 0))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     private DecisionResponse evaluate(Set<String> categories) {
