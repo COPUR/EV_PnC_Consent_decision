@@ -64,6 +64,10 @@ public class PostgresRedisConsentStore {
             "if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', tonumber(ARGV[2])) then "
                     + "return 1 end; return 0;";
 
+    private static final String RELEASE_LOCK_LUA =
+            "if redis.call('GET', KEYS[1]) == ARGV[1] then "
+                    + "return redis.call('DEL', KEYS[1]) else return 0 end;";
+
     private static final String UPSERT_REVOCATION_MARKER_LUA =
             "local cur = redis.call('GET', KEYS[1]); "
                     + "local nextTs = tonumber(ARGV[1]); "
@@ -516,24 +520,25 @@ public class PostgresRedisConsentStore {
         return jedisPool != null || !databaseUrl.isBlank();
     }
 
-    public boolean tryAcquireIdempotencyLock(String cacheKey, long ttlMs) {
+    public boolean tryAcquireIdempotencyLock(String cacheKey, String lockToken, long ttlMs) {
         if (jedisPool == null) {
             return true;
         }
         String key = "evpnc:idem:lock:" + cacheKey;
         try (Jedis jedis = jedisPool.getResource()) {
             Object res = jedis.eval(ACQUIRE_LOCK_LUA, List.of(key),
-                    List.of("1", Long.toString(Math.max(100L, ttlMs))));
+                    List.of(Objects.requireNonNull(lockToken), Long.toString(Math.max(100L, ttlMs))));
             return res instanceof Number num && num.longValue() == 1L;
         }
     }
 
-    public void releaseIdempotencyLock(String cacheKey) {
+    public void releaseIdempotencyLock(String cacheKey, String lockToken) {
         if (jedisPool == null) {
             return;
         }
+        String key = "evpnc:idem:lock:" + cacheKey;
         try (Jedis jedis = jedisPool.getResource()) {
-            jedis.del("evpnc:idem:lock:" + cacheKey);
+            jedis.eval(RELEASE_LOCK_LUA, List.of(key), List.of(Objects.requireNonNull(lockToken)));
         }
     }
 
@@ -599,7 +604,9 @@ public class PostgresRedisConsentStore {
         }
         if (jedisPool != null) {
             long ttlSec = Math.max(1L, expiresAt.getEpochSecond() - now.getEpochSecond());
-            String value = expiresAt.toEpochMilli() + "|" + fingerprint.replace("|", "_") + "|" + responseJson;
+            String encodedFp = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(
+                    fingerprint.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            String value = expiresAt.toEpochMilli() + "|" + encodedFp + "|" + responseJson;
             try (Jedis jedis = jedisPool.getResource()) {
                 jedis.setex("evpnc:idem:" + cacheKey, ttlSec, value);
             }
@@ -616,7 +623,9 @@ public class PostgresRedisConsentStore {
             return null;
         }
         Instant exp = Instant.ofEpochMilli(Long.parseLong(raw.substring(0, sep1)));
-        String fp = raw.substring(sep1 + 1, sep2);
+        String fp = new String(
+                java.util.Base64.getUrlDecoder().decode(raw.substring(sep1 + 1, sep2)),
+                java.nio.charset.StandardCharsets.UTF_8);
         String json = raw.substring(sep2 + 1);
         return new StoredIdempotencyRecord(fp, json, exp);
     }
