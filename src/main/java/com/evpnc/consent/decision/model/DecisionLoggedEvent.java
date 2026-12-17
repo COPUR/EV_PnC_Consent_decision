@@ -3,6 +3,7 @@ package com.evpnc.consent.decision.model;
 import com.evpnc.consent.decision.outbox.DeterministicEventId;
 import java.security.SecureRandom;
 import java.time.Instant;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
 
@@ -28,34 +29,48 @@ public record DecisionLoggedEvent(
     }
 
     public static DecisionLoggedEvent fromDecision(DecisionResponse d, String traceparent) {
-        return fromDecision(d, traceparent, null);
+        String legacyMandate = d.grantId() != null ? "mnd-" + d.grantId().toString().substring(0, 8) : "none";
+        return buildEvent(d, traceparent, legacyMandate);
     }
 
     public static DecisionLoggedEvent fromDecision(
             DecisionResponse d, String traceparent, String explicitMandateId) {
+        String mandateId = resolveMandateId(explicitMandateId, d);
+        return buildEvent(d, traceparent, mandateId);
+    }
+
+    private static DecisionLoggedEvent buildEvent(
+            DecisionResponse d, String traceparent, String mandateId) {
         UUID eventId = DeterministicEventId.forDecisionLogged(d.tenantId(), d.decisionId());
         String safeTp = resolveTraceparent(traceparent);
-        String mandateId = resolveMandateId(explicitMandateId, d);
-        Map<String, String> ceHeaders = Map.ofEntries(
-                Map.entry("ce_id", eventId.toString()), Map.entry("ce_specversion", SPEC_VERSION),
-                Map.entry("ce_type", TOPIC), Map.entry("ce_source", CE_SOURCE),
-                Map.entry("ce_time", d.evaluatedAt().toString()), Map.entry("ce_subject", d.decisionId().toString()),
-                Map.entry("traceparent", safeTp), Map.entry("correlationid", d.correlationId()),
-                Map.entry("mandateid", mandateId), Map.entry("dataclass", DATA_CLASSIFICATION),
-                Map.entry("tenant_id", d.tenantId()));
+        Map<String, String> ceHeaders = new LinkedHashMap<>();
+        ceHeaders.put("ce_id", eventId.toString());
+        ceHeaders.put("ce_specversion", SPEC_VERSION);
+        ceHeaders.put("ce_type", TOPIC);
+        ceHeaders.put("ce_source", CE_SOURCE);
+        ceHeaders.put("ce_time", d.evaluatedAt().toString());
+        ceHeaders.put("ce_subject", d.decisionId().toString());
+        ceHeaders.put("traceparent", safeTp);
+        ceHeaders.put("correlationid", d.correlationId());
+        if (mandateId != null && !mandateId.isBlank()) {
+            ceHeaders.put("mandateid", mandateId);
+        }
+        ceHeaders.put("dataclass", DATA_CLASSIFICATION);
+        ceHeaders.put("tenant_id", d.tenantId());
         DecisionPayload body = new DecisionPayload(
                 d.decisionId(), d.tenantId(), d.driverRef(), d.hubId(), d.purposeCode(),
                 d.requestedDataCategories(), d.outcome(), d.reasonCode(), d.reasonDetail(), d.ttlSeconds(),
                 d.failClosed(), d.grantId(), d.safeguardId(), d.policyVersion(), d.evaluatedAt(), d.expiresAt());
-        return new DecisionLoggedEvent(ceHeaders, eventId, "DecisionLogged", 1, SPEC_VERSION, d.evaluatedAt(),
-                CE_SOURCE, d.decisionId(), d.tenantId(), d.correlationId(), DATA_CLASSIFICATION, body, null);
+        return new DecisionLoggedEvent(Map.copyOf(ceHeaders), eventId, "DecisionLogged", 1, SPEC_VERSION,
+                d.evaluatedAt(), CE_SOURCE, d.decisionId(), d.tenantId(), d.correlationId(),
+                DATA_CLASSIFICATION, body, null);
     }
 
     private static String resolveMandateId(String explicitMandateId, DecisionResponse d) {
         if (explicitMandateId != null && !explicitMandateId.isBlank()) {
             return explicitMandateId.trim();
         }
-        return d.grantId() != null ? "mnd-" + d.grantId().toString().substring(0, 8) : "none";
+        return d.grantId() != null ? "mnd-" + d.grantId().toString().substring(0, 8) : null;
     }
 
     private static String resolveTraceparent(String traceparent) {

@@ -156,6 +156,30 @@ class EvJourneyManifestAndIdempotencyIntegrationTest {
         assertThat(ceHeaders.get("ce_type")).isEqualTo("ev.consent.decision-logged.v1");
         assertThat(ceHeaders.get("traceparent")).isNotNull();
 
+        String anonDriver = "drv_evj_nomnd_001";
+        String anonPayload = """
+                {
+                  "driverRef": "%s",
+                  "hubId": "%s",
+                  "purposeCode": "%s",
+                  "requestedDataCategories": ["EMAID_CONTRACT_REF"],
+                  "correlationId": "corr-evj-nomandate-deny"
+                }
+                """.formatted(anonDriver, HUB, PURPOSE);
+        mockMvc.perform(post("/v1/decisions/evaluate")
+                        .header("Authorization", "Bearer " + bearerToken)
+                        .header("X-Tenant-Id", TENANT)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(anonPayload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.outcome").value("DENY"));
+        assertThat(auditSink.awaitPendingPersisted(Duration.ofSeconds(3))).isTrue();
+        List<OutboxEvent> anonRows = outboxRepository.findEvents(
+                TENANT, List.of(OutboxRepository.PRODUCER_DECISION), null, List.of(), null, anonDriver, 10);
+        assertThat(anonRows).isNotEmpty();
+        Map<String, Object> anonHeaders = objectMapper.readValue(anonRows.get(0).headersJson(), Map.class);
+        assertThat(anonHeaders).doesNotContainKey("mandateid");
+
         UUID safeguardId = UUID.randomUUID();
         Instant now = Instant.now();
         readModelStore.upsertSafeguard(new SafeguardProjection(

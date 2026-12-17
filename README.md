@@ -23,7 +23,7 @@ Part of the **EV Owners Roaming Consent** project: a central, neutral consent re
 ## Exposed Services, PoV & ASP Registration (`COPUR/Api-Souq-Plus`)
 
 - **Point of View (PoV)**: Fail-closed roaming PDP sub-50 ms authorization boundary for EV-J1..EV-J4 journeys within the bounded EV PnC consent context (`p95 <= 50 ms`, no cross-family runtime coupling).
-- **ASP Registration**: Registered in-repo via [`api-manifest.yaml`](api-manifest.yaml) targeting `COPUR/Api-Souq-Plus` (`serviceId: ev-pnc-consent-decision`, OpenAPI 3.1.0 [`openapi/consent-v1.yaml`](openapi/consent-v1.yaml), AsyncAPI 3.0.0 [`asyncapi/roaming-consent-events-v1.yaml`](asyncapi/roaming-consent-events-v1.yaml)).
+- **ASP Registration**: Registered in-repo via [`api-manifest.yaml`](api-manifest.yaml) targeting `COPUR/Api-Souq-Plus` (`serviceId: ev-pnc-consent-decision`, OpenAPI 3.1.0 [`openapi/consent-decision-v1.yaml`](openapi/consent-decision-v1.yaml), AsyncAPI 3.0.0 [`asyncapi/consent-decision-events-v1.yaml`](asyncapi/consent-decision-events-v1.yaml)).
 - **BDAT Architecture Vision**:
   - **Business**: Autonomous EV-J1..J4 consent & spend-cap gating under KVKK Art. 9 safeguards (`EV-KPI-02`).
   - **Data**: Pseudonymous read-model projections (`ConsentReadModelStore`, `PostgresRedisConsentStore`) + bounded idempotency & L1/L2 decision caches (`CON_DECISION_IDEMPOTENCY_*`).

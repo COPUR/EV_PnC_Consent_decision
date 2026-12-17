@@ -60,6 +60,10 @@ public class PostgresRedisConsentStore {
                     + "redis.call('INCRBY', KEYS[2], amt); "
                     + "return 1;";
 
+    private static final String ACQUIRE_LOCK_LUA =
+            "if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', tonumber(ARGV[2])) then "
+                    + "return 1 end; return 0;";
+
     private static final String UPSERT_REVOCATION_MARKER_LUA =
             "local cur = redis.call('GET', KEYS[1]); "
                     + "local nextTs = tonumber(ARGV[1]); "
@@ -198,6 +202,13 @@ public class PostgresRedisConsentStore {
                     + "currency VARCHAR(8) NOT NULL, "
                     + "session_state VARCHAR(32) NOT NULL, "
                     + "created_at TIMESTAMPTZ NOT NULL)");
+            st.execute("CREATE TABLE IF NOT EXISTS command_idempotency ("
+                    + "cache_key VARCHAR(256) PRIMARY KEY, "
+                    + "tenant_id VARCHAR(64) NOT NULL, "
+                    + "fingerprint VARCHAR(512) NOT NULL, "
+                    + "response_json TEXT NOT NULL, "
+                    + "expires_at TIMESTAMPTZ NOT NULL, "
+                    + "updated_at TIMESTAMPTZ NOT NULL)");
         } catch (SQLException ex) {
             throw new IllegalStateException("Failed initializing PostgreSQL schema", ex);
         }
@@ -501,6 +512,115 @@ public class PostgresRedisConsentStore {
         }
     }
 
+    public boolean hasDistributedIdempotencyBacking() {
+        return jedisPool != null || !databaseUrl.isBlank();
+    }
+
+    public boolean tryAcquireIdempotencyLock(String cacheKey, long ttlMs) {
+        if (jedisPool == null) {
+            return true;
+        }
+        String key = "evpnc:idem:lock:" + cacheKey;
+        try (Jedis jedis = jedisPool.getResource()) {
+            Object res = jedis.eval(ACQUIRE_LOCK_LUA, List.of(key),
+                    List.of("1", Long.toString(Math.max(100L, ttlMs))));
+            return res instanceof Number num && num.longValue() == 1L;
+        }
+    }
+
+    public void releaseIdempotencyLock(String cacheKey) {
+        if (jedisPool == null) {
+            return;
+        }
+        try (Jedis jedis = jedisPool.getResource()) {
+            jedis.del("evpnc:idem:lock:" + cacheKey);
+        }
+    }
+
+    public Optional<StoredIdempotencyRecord> findCommandIdempotency(String cacheKey, Instant now) {
+        if (jedisPool != null) {
+            try (Jedis jedis = jedisPool.getResource()) {
+                String raw = jedis.get("evpnc:idem:" + cacheKey);
+                if (raw != null && !raw.isBlank()) {
+                    StoredIdempotencyRecord parsed = parseIdempotencyValue(raw);
+                    if (parsed != null && parsed.expiresAt().isAfter(now)) {
+                        return Optional.of(parsed);
+                    }
+                }
+            }
+        }
+        if (!databaseUrl.isBlank()) {
+            String sql = "SELECT fingerprint, response_json, expires_at FROM command_idempotency "
+                    + "WHERE cache_key = ? AND expires_at > ?";
+            try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setString(1, cacheKey);
+                ps.setObject(2, java.sql.Timestamp.from(now));
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        return Optional.of(new StoredIdempotencyRecord(
+                                rs.getString("fingerprint"),
+                                rs.getString("response_json"),
+                                toInstant(rs.getTimestamp("expires_at"))));
+                    }
+                }
+            } catch (SQLException ex) {
+                throw new IllegalStateException("Failed querying command idempotency in PostgreSQL", ex);
+            }
+        }
+        return Optional.empty();
+    }
+
+    public void saveCommandIdempotency(
+            String cacheKey,
+            String tenantId,
+            String fingerprint,
+            String responseJson,
+            Instant expiresAt,
+            Instant now) {
+        if (!databaseUrl.isBlank()) {
+            String sql = "INSERT INTO command_idempotency "
+                    + "(cache_key, tenant_id, fingerprint, response_json, expires_at, updated_at) "
+                    + "VALUES (?, ?, ?, ?, ?, ?) "
+                    + "ON CONFLICT (cache_key) DO UPDATE SET "
+                    + "fingerprint = EXCLUDED.fingerprint, response_json = EXCLUDED.response_json, "
+                    + "expires_at = EXCLUDED.expires_at, updated_at = EXCLUDED.updated_at "
+                    + "WHERE command_idempotency.expires_at <= EXCLUDED.updated_at";
+            try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setString(1, cacheKey);
+                ps.setString(2, tenantId);
+                ps.setString(3, fingerprint);
+                ps.setString(4, responseJson);
+                ps.setObject(5, java.sql.Timestamp.from(expiresAt));
+                ps.setObject(6, java.sql.Timestamp.from(now));
+                ps.executeUpdate();
+            } catch (SQLException ex) {
+                throw new IllegalStateException("Failed saving command idempotency in PostgreSQL", ex);
+            }
+        }
+        if (jedisPool != null) {
+            long ttlSec = Math.max(1L, expiresAt.getEpochSecond() - now.getEpochSecond());
+            String value = expiresAt.toEpochMilli() + "|" + fingerprint.replace("|", "_") + "|" + responseJson;
+            try (Jedis jedis = jedisPool.getResource()) {
+                jedis.setex("evpnc:idem:" + cacheKey, ttlSec, value);
+            }
+        }
+    }
+
+    private static StoredIdempotencyRecord parseIdempotencyValue(String raw) {
+        int sep1 = raw.indexOf('|');
+        if (sep1 <= 0) {
+            return null;
+        }
+        int sep2 = raw.indexOf('|', sep1 + 1);
+        if (sep2 <= sep1 + 1) {
+            return null;
+        }
+        Instant exp = Instant.ofEpochMilli(Long.parseLong(raw.substring(0, sep1)));
+        String fp = raw.substring(sep1 + 1, sep2);
+        String json = raw.substring(sep2 + 1);
+        return new StoredIdempotencyRecord(fp, json, exp);
+    }
+
     private static String revocationRedisKey(String tenantId, String driverRef, String purposeCode) {
         return "evpnc:revoked:" + tenantId + ":" + driverRef + ":" + purposeCode;
     }
@@ -543,6 +663,12 @@ public class PostgresRedisConsentStore {
      * Durable cross-hub revocation marker stored in Redis.
      */
     public record RevocationMarker(UUID grantId, long version, Instant revokedAt) {
+    }
+
+    /**
+     * Durable command idempotency record backed by Redis/PostgreSQL.
+     */
+    public record StoredIdempotencyRecord(String fingerprint, String responseJson, Instant expiresAt) {
     }
 
     /**

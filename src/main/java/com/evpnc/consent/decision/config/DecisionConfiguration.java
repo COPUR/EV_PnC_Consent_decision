@@ -105,13 +105,17 @@ public class DecisionConfiguration {
             @Value("${evpnc.decision.idempotency.max-entries:10000}") int maxEntries,
             @Value("${evpnc.decision.idempotency.ttl-seconds:3600}") long ttlSeconds,
             Clock decisionClock,
-            ObjectProvider<MeterRegistry> meterRegistryProvider) {
+            ObjectProvider<MeterRegistry> meterRegistryProvider,
+            ObjectProvider<PostgresRedisConsentStore> consentStoreProvider,
+            ObjectProvider<ObjectMapper> mapperProvider) {
         return new CommandIdempotencyCache(
                 enabled,
                 maxEntries,
                 ttlSeconds,
                 decisionClock,
-                meterRegistryProvider.getIfAvailable(SimpleMeterRegistry::new));
+                meterRegistryProvider.getIfAvailable(SimpleMeterRegistry::new),
+                consentStoreProvider.getIfAvailable(),
+                mapperProvider.getIfAvailable(ObjectMapper::new));
     }
 
     @Bean

@@ -45,9 +45,9 @@ spec:
     openapi:
       version: "3.1.0"
       jsonSchemaDialect: "https://json-schema.org/draft/2020-12/schema"
-      path: openapi/consent-v1.yaml
-      securitySchemes: [bearerJwt, oauth2Client, mutualTls]
+      path: openapi/consent-decision-v1.yaml
+      securitySchemes: [bearerJwt]
     asyncapi:
       version: "3.0.0"
       specs:
-        - asyncapi/roaming-consent-events-v1.yaml
+        - asyncapi/consent-decision-events-v1.yaml
