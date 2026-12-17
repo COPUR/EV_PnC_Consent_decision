@@ -7,6 +7,8 @@ import com.evpnc.consent.decision.model.GrantProjection;
 import com.evpnc.consent.decision.model.GrantStatus;
 import com.evpnc.consent.decision.persistence.PostgresRedisConsentStore;
 import com.evpnc.consent.decision.service.ConsentDecisionService;
+import com.evpnc.consent.decision.shared.CommandIdempotencyCache;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.net.URI;
 import java.time.Clock;
 import java.time.Instant;
@@ -15,7 +17,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -34,34 +38,48 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/v1")
 public class GrantAndSessionController {
 
+    private static final String HEADER_IDEMPOTENCY_KEY = "Idempotency-Key";
+
     private final PostgresRedisConsentStore consentStore;
     private final ConsentDecisionService decisionService;
     private final LocalOidcIssuerService receiptSigner;
     private final Clock clock;
+    private final CommandIdempotencyCache idempotencyCache;
 
     public GrantAndSessionController(
             PostgresRedisConsentStore consentStore,
             ConsentDecisionService decisionService,
             LocalOidcIssuerService receiptSigner,
             Clock clock) {
+        this(consentStore, decisionService, receiptSigner, clock,
+                new CommandIdempotencyCache(true, 10000, 3600L, clock, new SimpleMeterRegistry()));
+    }
+
+    @Autowired
+    public GrantAndSessionController(
+            PostgresRedisConsentStore consentStore,
+            ConsentDecisionService decisionService,
+            LocalOidcIssuerService receiptSigner,
+            Clock clock,
+            CommandIdempotencyCache idempotencyCache) {
         this.consentStore = Objects.requireNonNull(consentStore, "consentStore must not be null");
         this.decisionService = Objects.requireNonNull(decisionService, "decisionService must not be null");
         this.receiptSigner = Objects.requireNonNull(receiptSigner, "receiptSigner must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
+        this.idempotencyCache = Objects.requireNonNull(idempotencyCache, "idempotencyCache must not be null");
     }
 
     @PostMapping("/grants")
     public ResponseEntity<Map<String, Object>> createGrant(
             @RequestHeader(DecisionController.HEADER_TENANT_ID) String tenantId,
+            @RequestHeader(value = HEADER_IDEMPOTENCY_KEY, required = false) String idempotencyKey,
+            @RequestHeader(value = DecisionController.HEADER_MANDATE_ID, required = false) String explicitMandateId,
             @RequestBody CreateGrantRequest request) {
         String normalizedTenant = normalizeTenant(tenantId);
         if (request == null || request.driverRef() == null || request.driverRef().isBlank()) {
             throw new DecisionApiException(HttpStatus.BAD_REQUEST, "INVALID_GRANT_REQUEST",
                     "driverRef is required");
         }
-        Instant now = clock.instant();
-        UUID grantId = UUID.randomUUID();
-        String mandateId = "mnd-" + grantId.toString().substring(0, 8);
         String hubId = defaultText(request.hubId(), "hubject").toLowerCase(Locale.ROOT);
         String purposeCode = defaultText(request.purposeCode(), "CHARGING_AUTHORISATION")
                 .toUpperCase(Locale.ROOT);
@@ -70,45 +88,40 @@ public class GrantAndSessionController {
                 : request.dataCategories();
         String emaid = defaultText(request.emaid(), "TR*EMS*C0001*1");
         long spendCapMinor = request.spendCapMinor() > 0 ? request.spendCapMinor() : 150000L;
+        String fingerprint = normalizedTenant + "|" + request.driverRef().trim() + "|" + hubId + "|"
+                + purposeCode + "|" + new TreeSet<>(categories) + "|" + request.safeguardId() + "|"
+                + emaid + "|" + spendCapMinor + "|" + defaultText(explicitMandateId, "");
 
-        GrantProjection projection = new GrantProjection(
-                grantId,
-                normalizedTenant,
-                1L,
-                request.driverRef().trim(),
-                hubId,
-                Set.of(purposeCode),
-                categories,
-                GrantStatus.ACTIVE,
-                request.safeguardId(),
-                now,
-                now.plusSeconds(86400L),
-                null,
-                now);
-        String receiptJws = receiptSigner.signEs256Receipt(
-                grantId,
-                mandateId,
-                normalizedTenant,
-                projection.driverRef(),
-                hubId,
-                purposeCode,
-                projection.dataCategories(),
-                now);
-        consentStore.saveGrant(new PostgresRedisConsentStore.GrantRecord(
-                projection, mandateId, emaid, spendCapMinor, receiptJws));
+        Map<String, Object> body = idempotencyCache.execute(
+                "create_grant", normalizedTenant, idempotencyKey, fingerprint, () -> {
+                    Instant now = clock.instant();
+                    UUID grantId = UUID.randomUUID();
+                    String mandateId = defaultText(explicitMandateId,
+                            "mnd-" + grantId.toString().substring(0, 8));
+                    GrantProjection projection = new GrantProjection(
+                            grantId, normalizedTenant, 1L, request.driverRef().trim(),
+                            hubId, Set.of(purposeCode), categories, GrantStatus.ACTIVE,
+                            request.safeguardId(), now, now.plusSeconds(86400L), null, now);
+                    String receiptJws = receiptSigner.signEs256Receipt(
+                            grantId, mandateId, normalizedTenant, projection.driverRef(),
+                            hubId, purposeCode, projection.dataCategories(), now);
+                    consentStore.saveGrant(new PostgresRedisConsentStore.GrantRecord(
+                            projection, mandateId, emaid, spendCapMinor, receiptJws));
 
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("grantId", grantId);
-        body.put("mandateId", mandateId);
-        body.put("tenantId", normalizedTenant);
-        body.put("driverRef", projection.driverRef());
-        body.put("hubId", hubId);
-        body.put("purposeCode", purposeCode);
-        body.put("status", GrantStatus.ACTIVE.name());
-        body.put("emaid", emaid);
-        body.put("spendCapMinor", spendCapMinor);
-        body.put("receiptJws", receiptJws);
-        return ResponseEntity.created(URI.create("/v1/grants/" + grantId)).body(body);
+                    Map<String, Object> created = new LinkedHashMap<>();
+                    created.put("grantId", grantId);
+                    created.put("mandateId", mandateId);
+                    created.put("tenantId", normalizedTenant);
+                    created.put("driverRef", projection.driverRef());
+                    created.put("hubId", hubId);
+                    created.put("purposeCode", purposeCode);
+                    created.put("status", GrantStatus.ACTIVE.name());
+                    created.put("emaid", emaid);
+                    created.put("spendCapMinor", spendCapMinor);
+                    created.put("receiptJws", receiptJws);
+                    return created;
+                });
+        return ResponseEntity.created(URI.create("/v1/grants/" + body.get("grantId"))).body(body);
     }
 
     @GetMapping("/grants/{grantId}/receipt")
@@ -138,6 +151,8 @@ public class GrantAndSessionController {
     public ResponseEntity<Map<String, Object>> authorizeSession(
             @RequestHeader(DecisionController.HEADER_TENANT_ID) String tenantId,
             @RequestHeader(value = DecisionController.HEADER_TRACEPARENT, required = false) String traceparent,
+            @RequestHeader(value = HEADER_IDEMPOTENCY_KEY, required = false) String idempotencyKey,
+            @RequestHeader(value = DecisionController.HEADER_MANDATE_ID, required = false) String mandateId,
             @RequestBody SessionAuthorizeRequest request) {
         String normalizedTenant = normalizeTenant(tenantId);
         if (request == null || request.driverRef() == null || request.driverRef().isBlank()) {
@@ -151,58 +166,53 @@ public class GrantAndSessionController {
                 || request.requestedDataCategories().isEmpty())
                 ? Set.of("EMAID_CONTRACT_REF")
                 : request.requestedDataCategories();
-        String correlationId = "corr-sess-" + UUID.randomUUID().toString().substring(0, 8);
-
-        DecisionResponse decision = decisionService.evaluate(new ConsentDecisionService.EvaluateCommand(
-                normalizedTenant,
-                request.driverRef().trim(),
-                hubId,
-                purposeCode,
-                categories,
-                correlationId,
-                traceparent));
-
-        UUID sessionId = UUID.randomUUID();
         String emaid = defaultText(request.emaid(), "TR*EMS*C0001*1");
         String currency = defaultText(request.currency(), "TRY");
         long amountMinor = Math.max(0L, request.amountMinor());
+        String fingerprint = normalizedTenant + "|" + request.driverRef().trim() + "|" + hubId + "|"
+                + emaid + "|" + purposeCode + "|" + new TreeSet<>(categories) + "|" + amountMinor
+                + "|" + currency + "|" + defaultText(mandateId, "");
 
-        String sessionState = "DENIED";
-        String receiptJws = "";
-        if (decision.outcome() == DecisionOutcome.ALLOW) {
-            boolean capOk = consentStore.tryDebitSpendCap(normalizedTenant, request.driverRef().trim(), amountMinor);
-            sessionState = capOk ? "CAPTURED" : "CAP_EXCEEDED";
-            if (decision.grantId() != null) {
-                receiptJws = consentStore.findGrant(decision.grantId())
-                        .map(PostgresRedisConsentStore.GrantRecord::receiptJws)
-                        .orElse("");
-            }
-        }
-        if (decision.grantId() != null) {
-            consentStore.saveSession(
-                    sessionId,
-                    normalizedTenant,
-                    decision.grantId(),
-                    decision.decisionId(),
-                    request.driverRef().trim(),
-                    emaid,
-                    amountMinor,
-                    currency,
-                    sessionState,
-                    clock.instant());
-        }
+        Map<String, Object> body = idempotencyCache.execute(
+                "authorize_session", normalizedTenant, idempotencyKey, fingerprint, () -> {
+                    String correlationId = "corr-sess-" + UUID.randomUUID().toString().substring(0, 8);
+                    DecisionResponse decision = decisionService.evaluate(
+                            new ConsentDecisionService.EvaluateCommand(
+                                    normalizedTenant, request.driverRef().trim(), hubId, purposeCode,
+                                    categories, correlationId, traceparent, mandateId));
+                    UUID sessionId = UUID.randomUUID();
+                    String sessionState = "DENIED";
+                    String receiptJws = "";
+                    if (decision.outcome() == DecisionOutcome.ALLOW) {
+                        boolean capOk = consentStore.tryDebitSpendCap(
+                                normalizedTenant, request.driverRef().trim(), amountMinor);
+                        sessionState = capOk ? "CAPTURED" : "CAP_EXCEEDED";
+                        if (decision.grantId() != null) {
+                            receiptJws = consentStore.findGrant(decision.grantId())
+                                    .map(PostgresRedisConsentStore.GrantRecord::receiptJws)
+                                    .orElse("");
+                        }
+                    }
+                    if (decision.grantId() != null) {
+                        consentStore.saveSession(
+                                sessionId, normalizedTenant, decision.grantId(), decision.decisionId(),
+                                request.driverRef().trim(), emaid, amountMinor, currency,
+                                sessionState, clock.instant());
+                    }
 
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("sessionId", sessionId);
-        body.put("decisionId", decision.decisionId());
-        body.put("decisionOutcome", decision.outcome().name());
-        body.put("reasonCode", decision.reasonCode().name());
-        body.put("sessionState", sessionState);
-        body.put("grantId", decision.grantId());
-        body.put("emaid", emaid);
-        body.put("amountMinor", amountMinor);
-        body.put("currency", currency);
-        body.put("receiptJws", receiptJws);
+                    Map<String, Object> created = new LinkedHashMap<>();
+                    created.put("sessionId", sessionId);
+                    created.put("decisionId", decision.decisionId());
+                    created.put("decisionOutcome", decision.outcome().name());
+                    created.put("reasonCode", decision.reasonCode().name());
+                    created.put("sessionState", sessionState);
+                    created.put("grantId", decision.grantId());
+                    created.put("emaid", emaid);
+                    created.put("amountMinor", amountMinor);
+                    created.put("currency", currency);
+                    created.put("receiptJws", receiptJws);
+                    return created;
+                });
         return ResponseEntity.ok(body);
     }
 

@@ -14,6 +14,7 @@ import com.evpnc.consent.decision.outbox.PostgresOutboxRepository;
 import com.evpnc.consent.decision.persistence.PostgresRedisConsentStore;
 import com.evpnc.consent.decision.projection.ConsentReadModelStore;
 import com.evpnc.consent.decision.service.ConsentDecisionService;
+import com.evpnc.consent.decision.shared.CommandIdempotencyCache;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Clock;
@@ -96,6 +97,25 @@ public class DecisionConfiguration {
         return new OutboxRelayService(repo, publisher, clock,
                 p.isEmpty() ? List.of(OutboxRepository.PRODUCER_DECISION) : p,
                 relayEnabled, pollMs, batchSize, leaseSec, retryMs, maxRetryMs, null);
+    }
+
+    @Bean
+    public CommandIdempotencyCache commandIdempotencyCache(
+            @Value("${evpnc.decision.idempotency.enabled:true}") boolean enabled,
+            @Value("${evpnc.decision.idempotency.max-entries:10000}") int maxEntries,
+            @Value("${evpnc.decision.idempotency.ttl-seconds:3600}") long ttlSeconds,
+            Clock decisionClock,
+            ObjectProvider<MeterRegistry> meterRegistryProvider,
+            ObjectProvider<PostgresRedisConsentStore> consentStoreProvider,
+            ObjectProvider<ObjectMapper> mapperProvider) {
+        return new CommandIdempotencyCache(
+                enabled,
+                maxEntries,
+                ttlSeconds,
+                decisionClock,
+                meterRegistryProvider.getIfAvailable(SimpleMeterRegistry::new),
+                consentStoreProvider.getIfAvailable(),
+                mapperProvider.getIfAvailable(ObjectMapper::new));
     }
 
     @Bean

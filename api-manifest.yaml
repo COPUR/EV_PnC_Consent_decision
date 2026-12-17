@@ -1,0 +1,53 @@
+apiVersion: asp.evpnc.internal/v1
+kind: ServiceCatalogManifest
+metadata:
+  serviceId: ev-pnc-consent-decision
+  displayName: EV PnC Roaming Consent Policy Decision Point (PDP)
+  family: EVPNC
+  boundedContext: EV_PnC_Consent_decision
+  owner: CON Consent Squad
+  status: candidate
+  cards:
+    - CON-4
+    - CON-13
+    - CON-25
+    - CON-26
+    - CON-36
+    - CON-39
+    - CON-49
+  externalRegistration:
+    targetRepo: COPUR/Api-Souq-Plus
+    mode: in-repo-manifest
+    registeredExternally: false
+    autoPush: false
+spec:
+  useCases:
+    - EV-J1
+    - EV-J2
+    - EV-J3
+    - EV-J4
+  kpis:
+    - id: EV-KPI-02
+      owner: business-architect
+      definition: (authorisedSessions / totalAuthAttempts) * 100 across consent PDP evaluations (p95 <= 50 ms)
+      dataSource: POST /v1/decisions/evaluate & POST /v1/sessions/authorize
+      source: /actuator/metrics
+  telemetry:
+    healthEndpoint: /actuator/health
+    metricsEndpoint: /actuator/metrics
+  privacyConstraints:
+    adr: ADR-0013
+    dataClass: pseudonymous
+    tenantField: tenant_id
+    failClosedDefault: true
+    bearerJwtRbacEnforced: true
+  contracts:
+    openapi:
+      version: "3.1.0"
+      jsonSchemaDialect: "https://json-schema.org/draft/2020-12/schema"
+      path: openapi/consent-decision-v1.yaml
+      securitySchemes: [bearerJwt]
+    asyncapi:
+      version: "3.0.0"
+      specs:
+        - asyncapi/consent-decision-events-v1.yaml

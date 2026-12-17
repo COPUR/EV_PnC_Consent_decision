@@ -180,7 +180,8 @@ public class ConsentDecisionService {
         }
 
         recordMetrics(response, cacheMode, System.nanoTime() - startNanos);
-        auditSink.publishAsync(DecisionLoggedEvent.fromDecision(response, command.traceparent()));
+        auditSink.publishAsync(DecisionLoggedEvent.fromDecision(
+                response, command.traceparent(), command.mandateId()));
         return response;
     }
 
@@ -581,6 +582,19 @@ public class ConsentDecisionService {
             String purposeCode,
             Set<String> requestedDataCategories,
             String correlationId,
-            String traceparent) {
+            String traceparent,
+            String mandateId) {
+
+        public EvaluateCommand(
+                String tenantId,
+                String driverRef,
+                String hubId,
+                String purposeCode,
+                Set<String> requestedDataCategories,
+                String correlationId,
+                String traceparent) {
+            this(tenantId, driverRef, hubId, purposeCode, requestedDataCategories,
+                    correlationId, traceparent, null);
+        }
     }
 }
