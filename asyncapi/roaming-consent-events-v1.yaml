@@ -1,0 +1,2102 @@
+asyncapi: 3.0.0
+id: urn:com:evpnc:consent:roaming-events:v1
+info:
+  title: EV Owners Roaming Consent Events
+  version: 1.0.0
+  description: |
+    Canonical AsyncAPI 3.0.0 contract for Kafka domain events published by `EV_PnC_Consent_registry`.
+
+    Requirements and ADRs traced:
+    - `RC-GATE-001`, `RC-GATE-003`: Event-fed read models in `EV_PnC_Consent_decision`, `ocpi-emsp`, and `hub-gateway` stay fail-closed.
+    - `RC-REV-001`, `RC-REV-002`: `RoamingGrantRevoked` propagates revocation within the 15-minute SLA (99%).
+    - `ADR-0010`: `ev.<context>.<fact-or-state>.v<N>` topic naming, single writer (`consent-registry`), CloudEvents Kafka headers, aggregate-keyed compacted topics.
+    - `ADR-0013`: Pseudonymous data classification only (`dataclass=pseudonymous`); no raw PII (VIN, plate, TCKN, phone, email, name) on Kafka.
+  contact:
+    name: EV_PnC_Consent Contracts Maintainers
+    url: https://github.com/COPUR/EV_PnC_Consent_contracts
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
+defaultContentType: application/json
+servers:
+  turkeyProdKafka:
+    host: kafka.consent.evpnc.example:9093
+    protocol: kafka-secure
+    description: Türkiye-resident Apache Kafka 4.x KRaft cluster (`RC-NFR-002`), RF=3, min.insync.replicas=2.
+    security:
+      - $ref: '#/components/securitySchemes/mutualTls'
+    bindings:
+      kafka:
+        schemaRegistryUrl: https://registry.evpnc.example/apis/ccompat/v7
+        schemaRegistryVendor: apicurio
+        bindingVersion: 0.5.0
+  turkeyStagingKafka:
+    host: kafka.staging.evpnc.example:9093
+    protocol: kafka-secure
+    description: Staging Kafka cluster in Türkiye for consumer-driven contract verification.
+    security:
+      - $ref: '#/components/securitySchemes/saslScram'
+    bindings:
+      kafka:
+        schemaRegistryUrl: https://registry.staging.evpnc.example/apis/ccompat/v7
+        schemaRegistryVendor: apicurio
+        bindingVersion: 0.5.0
+channels:
+  roamingGrantChanged:
+    address: ev.consent.grant-changed.v1
+    title: Roaming Grant State Changes
+    description: |
+      Compacted state topic keyed by `grantId` (one aggregate per driver x hub x purpose) carrying
+      `RoamingGrantActive` and `RoamingGrantRevoked` state events (`RC-REV-001`, `RC-GATE-001`).
+    messages:
+      RoamingGrantActive:
+        $ref: '#/components/messages/RoamingGrantActive'
+      RoamingGrantRevoked:
+        $ref: '#/components/messages/RoamingGrantRevoked'
+    bindings:
+      kafka:
+        topic: ev.consent.grant-changed.v1
+        partitions: 6
+        replicas: 3
+        topicConfiguration:
+          cleanup.policy:
+            - compact
+          min.insync.replicas: 2
+          segment.ms: 86400000
+          max.compaction.lag.ms: 86400000
+          delete.retention.ms: 86400000
+        bindingVersion: 0.5.0
+  safeguardChanged:
+    address: ev.consent.safeguard-changed.v1
+    title: Cross-Border Transfer Safeguard Changes
+    description: |
+      Compacted state topic keyed by `safeguardId` carrying `SafeguardChanged` events for KVKK Art. 9
+      transfer gating across PDP and roaming hub adapters (`RC-GATE-001`, `RC-GATE-003`).
+    messages:
+      SafeguardChanged:
+        $ref: '#/components/messages/SafeguardChanged'
+    bindings:
+      kafka:
+        topic: ev.consent.safeguard-changed.v1
+        partitions: 6
+        replicas: 3
+        topicConfiguration:
+          cleanup.policy:
+            - compact
+          min.insync.replicas: 2
+          segment.ms: 86400000
+          max.compaction.lag.ms: 86400000
+          delete.retention.ms: 86400000
+        bindingVersion: 0.5.0
+  noticePublished:
+    address: ev.consent.notice-published.v1
+    title: Consent Notice Published Events
+    description: |
+      Compacted state topic keyed by `noticeId` carrying `NoticePublished` events whenever a
+      versioned privacy notice becomes `ACTIVE` (`RC-CAT-003`).
+    messages:
+      NoticePublished:
+        $ref: '#/components/messages/NoticePublished'
+    bindings:
+      kafka:
+        topic: ev.consent.notice-published.v1
+        partitions: 6
+        replicas: 3
+        topicConfiguration:
+          cleanup.policy:
+            - compact
+          min.insync.replicas: 2
+          segment.ms: 86400000
+          max.compaction.lag.ms: 86400000
+          delete.retention.ms: 86400000
+        bindingVersion: 0.5.0
+  rightsRequestChanged:
+    address: ev.consent.rights-request-changed.v1
+    title: Data-Subject Rights Request State Changes
+    description: |
+      Compacted state topic keyed by `requestId` carrying `RightsRequestChanged` events under
+      KVKK Art. 11, including any grants automatically revoked on `ERASURE` or `WITHDRAWAL`.
+    messages:
+      RightsRequestChanged:
+        $ref: '#/components/messages/RightsRequestChanged'
+    bindings:
+      kafka:
+        topic: ev.consent.rights-request-changed.v1
+        partitions: 6
+        replicas: 3
+        topicConfiguration:
+          cleanup.policy:
+            - compact
+          min.insync.replicas: 2
+          segment.ms: 86400000
+          max.compaction.lag.ms: 86400000
+          delete.retention.ms: 86400000
+        bindingVersion: 0.5.0
+  revocationPropagationChanged:
+    address: ev.consent.revocation-propagation.v1
+    title: Revocation Propagation Task Status Changes
+    description: |
+      Compacted state topic keyed by `taskId` tracking `RevocationPropagationStatusChanged`
+      transitions (`PENDING`, `DELIVERED`, `FAILED_RETRYABLE`, `DEAD_LETTER`) within the 15-minute
+      `RC-REV-002` SLA.
+    messages:
+      RevocationPropagationStatusChanged:
+        $ref: '#/components/messages/RevocationPropagationStatusChanged'
+    bindings:
+      kafka:
+        topic: ev.consent.revocation-propagation.v1
+        partitions: 6
+        replicas: 3
+        topicConfiguration:
+          cleanup.policy:
+            - compact
+          min.insync.replicas: 2
+          segment.ms: 86400000
+          max.compaction.lag.ms: 86400000
+          delete.retention.ms: 86400000
+        bindingVersion: 0.5.0
+  grantEventLogged:
+    address: ev.consent.grant-event-logged.v1
+    title: Append-Only Roaming Grant Lifecycle Events
+    description: |
+      Append-only topic keyed by `grantId` recording every grant transition (`CREATED`, `REVOKED`,
+      `EXPIRED`) for durable audit consumption (`ADR-0010`, `RC-NFR-002`). Retained for 30 days.
+    messages:
+      GrantEventLogged:
+        $ref: '#/components/messages/GrantEventLogged'
+    bindings:
+      kafka:
+        topic: ev.consent.grant-event-logged.v1
+        partitions: 6
+        replicas: 3
+        topicConfiguration:
+          cleanup.policy:
+            - delete
+          retention.ms: 2592000000
+          min.insync.replicas: 2
+        bindingVersion: 0.5.0
+  decisionLogged:
+    address: ev.consent.decision-logged.v1
+    title: Append-Only PDP Decision Audit Events
+    description: |
+      Append-only topic keyed by `decisionId` emitted asynchronously by `consent-decision` for
+      every `PERMIT`/`DENY` evaluation (`RC-GATE-001`, `RC-GATE-003`, `RC-NFR-002`). Retained for 30 days.
+    messages:
+      DecisionLogged:
+        $ref: '#/components/messages/DecisionLogged'
+    bindings:
+      kafka:
+        topic: ev.consent.decision-logged.v1
+        partitions: 6
+        replicas: 3
+        topicConfiguration:
+          cleanup.policy:
+            - delete
+          retention.ms: 2592000000
+          min.insync.replicas: 2
+        bindingVersion: 0.5.0
+  guestAdhocChanged:
+    address: ev.consent.guest-adhoc-changed.v1
+    title: Guest Ad-Hoc AFIR Charging Events
+    description: |
+      Compacted state topic keyed by `preauthId` carrying `GuestAdHocChanged` events for
+      non-account AFIR ad-hoc card/QR charging (`CON-36`, `EV-J3`, `EV-06`, `EV-07`).
+    messages:
+      GuestAdHocChanged:
+        $ref: '#/components/messages/GuestAdHocChanged'
+    bindings:
+      kafka:
+        topic: ev.consent.guest-adhoc-changed.v1
+        partitions: 6
+        replicas: 3
+        topicConfiguration:
+          cleanup.policy:
+            - compact
+          min.insync.replicas: 2
+          segment.ms: 86400000
+          max.compaction.lag.ms: 86400000
+          delete.retention.ms: 86400000
+        bindingVersion: 0.5.0
+  eudiPidChanged:
+    address: ev.consent.eudi-pid-changed.v1
+    title: EUDI Wallet PID Binding Events
+    description: |
+      Compacted state topic keyed by `bindingId` carrying `EudiPidChanged` events for
+      eIDAS 2.0 EUDI Wallet PID onboarding and revocation (`CON-38`, `CON-39`, `EV-J1`, `EV-14`).
+    messages:
+      EudiPidChanged:
+        $ref: '#/components/messages/EudiPidChanged'
+    bindings:
+      kafka:
+        topic: ev.consent.eudi-pid-changed.v1
+        partitions: 6
+        replicas: 3
+        topicConfiguration:
+          cleanup.policy:
+            - compact
+          min.insync.replicas: 2
+          segment.ms: 86400000
+          max.compaction.lag.ms: 86400000
+          delete.retention.ms: 86400000
+        bindingVersion: 0.5.0
+  dataActShareChanged:
+    address: ev.consent.data-act-share-changed.v1
+    title: EU Data Act Third-Party Data Share Events
+    description: |
+      Compacted state topic keyed by `shareId` carrying `DataActShareChanged` events for
+      EU Data Act (EU 2023/2854) consented vehicle data sharing (`CON-37`, `CON-39`, `EV-J4`, `EV-13`).
+    messages:
+      DataActShareChanged:
+        $ref: '#/components/messages/DataActShareChanged'
+    bindings:
+      kafka:
+        topic: ev.consent.data-act-share-changed.v1
+        partitions: 6
+        replicas: 3
+        topicConfiguration:
+          cleanup.policy:
+            - compact
+          min.insync.replicas: 2
+          segment.ms: 86400000
+          max.compaction.lag.ms: 86400000
+          delete.retention.ms: 86400000
+        bindingVersion: 0.5.0
+operations:
+  publishRoamingGrantActive:
+    action: send
+    channel:
+      $ref: '#/channels/roamingGrantChanged'
+    title: Publish RoamingGrantActive event
+    summary: Emitted via transactional outbox when a roaming consent grant becomes active.
+    messages:
+      - $ref: '#/channels/roamingGrantChanged/messages/RoamingGrantActive'
+    bindings:
+      kafka:
+        clientId:
+          type: string
+          const: consent-registry-outbox
+        bindingVersion: 0.5.0
+  publishRoamingGrantRevoked:
+    action: send
+    channel:
+      $ref: '#/channels/roamingGrantChanged'
+    title: Publish RoamingGrantRevoked event
+    summary: Emitted via transactional outbox on grant revocation (`RC-REV-001`).
+    messages:
+      - $ref: '#/channels/roamingGrantChanged/messages/RoamingGrantRevoked'
+    bindings:
+      kafka:
+        clientId:
+          type: string
+          const: consent-registry-outbox
+        bindingVersion: 0.5.0
+  publishSafeguardChanged:
+    action: send
+    channel:
+      $ref: '#/channels/safeguardChanged'
+    title: Publish SafeguardChanged event
+    summary: Emitted via transactional outbox whenever a KVKK transfer safeguard is created or transitions state.
+    messages:
+      - $ref: '#/channels/safeguardChanged/messages/SafeguardChanged'
+    bindings:
+      kafka:
+        clientId:
+          type: string
+          const: consent-registry-outbox
+        bindingVersion: 0.5.0
+  consumeRoamingGrantChanges:
+    action: receive
+    channel:
+      $ref: '#/channels/roamingGrantChanged'
+    title: Consume roaming grant active/revoked state updates
+    summary: Consumed by PDP cache (`consent-decision`), `ocpi-emsp`, `hub-gateway`, and `plugcharge`.
+    messages:
+      - $ref: '#/channels/roamingGrantChanged/messages/RoamingGrantActive'
+      - $ref: '#/channels/roamingGrantChanged/messages/RoamingGrantRevoked'
+    bindings:
+      kafka:
+        groupId:
+          type: string
+          enum:
+            - consent-decision-pdp
+            - ocpi-emsp-token-sync
+            - hub-gateway-readmodel
+            - plugcharge-pool-sync
+        bindingVersion: 0.5.0
+  consumeSafeguardChanges:
+    action: receive
+    channel:
+      $ref: '#/channels/safeguardChanged'
+    title: Consume KVKK safeguard state updates
+    summary: Consumed by PDP cache (`consent-decision`) and `hub-gateway` to enforce fail-closed transfer gating.
+    messages:
+      - $ref: '#/channels/safeguardChanged/messages/SafeguardChanged'
+    bindings:
+      kafka:
+        groupId:
+          type: string
+          enum:
+            - consent-decision-pdp
+            - hub-gateway-readmodel
+        bindingVersion: 0.5.0
+  publishNoticePublished:
+    action: send
+    channel:
+      $ref: '#/channels/noticePublished'
+    title: Publish NoticePublished event
+    summary: Emitted via transactional outbox when a new consent notice version is published.
+    messages:
+      - $ref: '#/channels/noticePublished/messages/NoticePublished'
+    bindings:
+      kafka:
+        clientId:
+          type: string
+          const: consent-registry-outbox
+        bindingVersion: 0.5.0
+  consumeNoticePublished:
+    action: receive
+    channel:
+      $ref: '#/channels/noticePublished'
+    title: Consume NoticePublished events
+    summary: Consumed by driver portals and consent audit archiver.
+    messages:
+      - $ref: '#/channels/noticePublished/messages/NoticePublished'
+    bindings:
+      kafka:
+        groupId:
+          type: string
+          enum:
+            - driver-portal-cache
+            - consent-audit-archiver
+        bindingVersion: 0.5.0
+  publishRightsRequestChanged:
+    action: send
+    channel:
+      $ref: '#/channels/rightsRequestChanged'
+    title: Publish RightsRequestChanged event
+    summary: Emitted via transactional outbox when a KVKK Art. 11 rights request is created or transitioned.
+    messages:
+      - $ref: '#/channels/rightsRequestChanged/messages/RightsRequestChanged'
+    bindings:
+      kafka:
+        clientId:
+          type: string
+          const: consent-registry-outbox
+        bindingVersion: 0.5.0
+  consumeRightsRequestChanges:
+    action: receive
+    channel:
+      $ref: '#/channels/rightsRequestChanged'
+    title: Consume RightsRequestChanged events
+    summary: Consumed by DPO workflow read model and consent audit archiver.
+    messages:
+      - $ref: '#/channels/rightsRequestChanged/messages/RightsRequestChanged'
+    bindings:
+      kafka:
+        groupId:
+          type: string
+          enum:
+            - dpo-workflow-readmodel
+            - consent-audit-archiver
+        bindingVersion: 0.5.0
+  publishRevocationPropagationChanged:
+    action: send
+    channel:
+      $ref: '#/channels/revocationPropagationChanged'
+    title: Publish RevocationPropagationStatusChanged event
+    summary: Emitted when a revocation propagation task is enqueued, retried, delivered, or dead-lettered (`RC-REV-002`).
+    messages:
+      - $ref: '#/channels/revocationPropagationChanged/messages/RevocationPropagationStatusChanged'
+    bindings:
+      kafka:
+        clientId:
+          type: string
+          const: consent-registry-outbox
+        bindingVersion: 0.5.0
+  consumeRevocationPropagationChanges:
+    action: receive
+    channel:
+      $ref: '#/channels/revocationPropagationChanged'
+    title: Consume RevocationPropagationStatusChanged events
+    summary: Consumed by propagation workers and SLA alerting monitors.
+    messages:
+      - $ref: '#/channels/revocationPropagationChanged/messages/RevocationPropagationStatusChanged'
+    bindings:
+      kafka:
+        groupId:
+          type: string
+          enum:
+            - propagation-worker
+            - sla-monitor
+        bindingVersion: 0.5.0
+  publishGrantEventLogged:
+    action: send
+    channel:
+      $ref: '#/channels/grantEventLogged'
+    title: Publish GrantEventLogged event
+    summary: Emitted via transactional outbox on every grant lifecycle transition for audit archival.
+    messages:
+      - $ref: '#/channels/grantEventLogged/messages/GrantEventLogged'
+    bindings:
+      kafka:
+        clientId:
+          type: string
+          const: consent-registry-outbox
+        bindingVersion: 0.5.0
+  consumeGrantEventLogged:
+    action: receive
+    channel:
+      $ref: '#/channels/grantEventLogged'
+    title: Consume GrantEventLogged events
+    summary: Consumed by consent-audit to append tamper-evident grant history records.
+    messages:
+      - $ref: '#/channels/grantEventLogged/messages/GrantEventLogged'
+    bindings:
+      kafka:
+        groupId:
+          type: string
+          enum:
+            - consent-audit-archiver
+        bindingVersion: 0.5.0
+  publishDecisionLogged:
+    action: send
+    channel:
+      $ref: '#/channels/decisionLogged'
+    title: Publish DecisionLogged event
+    summary: Emitted asynchronously by consent-decision PDP after each authorization decision.
+    messages:
+      - $ref: '#/channels/decisionLogged/messages/DecisionLogged'
+    bindings:
+      kafka:
+        clientId:
+          type: string
+          const: consent-decision-audit
+        bindingVersion: 0.5.0
+  consumeDecisionLogged:
+    action: receive
+    channel:
+      $ref: '#/channels/decisionLogged'
+    title: Consume DecisionLogged events
+    summary: Consumed by consent-audit to persist PDP decision audit logs.
+    messages:
+      - $ref: '#/channels/decisionLogged/messages/DecisionLogged'
+    bindings:
+      kafka:
+        groupId:
+          type: string
+          enum:
+            - consent-audit-archiver
+        bindingVersion: 0.5.0
+  publishGuestAdHocChanged:
+    action: send
+    channel:
+      $ref: '#/channels/guestAdhocChanged'
+    title: Publish GuestAdHocChanged event
+    summary: Emitted via transactional outbox for AFIR guest pre-auth and CDR capture state transitions.
+    messages:
+      - $ref: '#/channels/guestAdhocChanged/messages/GuestAdHocChanged'
+    bindings:
+      kafka:
+        clientId:
+          type: string
+          const: consent-registry-outbox
+        bindingVersion: 0.5.0
+  consumeGuestAdHocChanges:
+    action: receive
+    channel:
+      $ref: '#/channels/guestAdhocChanged'
+    title: Consume GuestAdHocChanged events
+    summary: Consumed by guest invoicing and EV PnC telemetry projectors.
+    messages:
+      - $ref: '#/channels/guestAdhocChanged/messages/GuestAdHocChanged'
+    bindings:
+      kafka:
+        groupId:
+          type: string
+          enum:
+            - ev-pnc-invoicing-guest
+            - consent-audit-archiver
+        bindingVersion: 0.5.0
+  publishEudiPidChanged:
+    action: send
+    channel:
+      $ref: '#/channels/eudiPidChanged'
+    title: Publish EudiPidChanged event
+    summary: Emitted via transactional outbox when an EUDI PID binding is verified, rejected, or revoked.
+    messages:
+      - $ref: '#/channels/eudiPidChanged/messages/EudiPidChanged'
+    bindings:
+      kafka:
+        clientId:
+          type: string
+          const: consent-registry-outbox
+        bindingVersion: 0.5.0
+  consumeEudiPidChanges:
+    action: receive
+    channel:
+      $ref: '#/channels/eudiPidChanged'
+    title: Consume EudiPidChanged events
+    summary: Consumed by contract onboarding read models and consent audit archiver.
+    messages:
+      - $ref: '#/channels/eudiPidChanged/messages/EudiPidChanged'
+    bindings:
+      kafka:
+        groupId:
+          type: string
+          enum:
+            - pnc-onboarding-readmodel
+            - consent-audit-archiver
+        bindingVersion: 0.5.0
+  publishDataActShareChanged:
+    action: send
+    channel:
+      $ref: '#/channels/dataActShareChanged'
+    title: Publish DataActShareChanged event
+    summary: Emitted via transactional outbox when an EU Data Act vehicle share is created, confirmed, or revoked.
+    messages:
+      - $ref: '#/channels/dataActShareChanged/messages/DataActShareChanged'
+    bindings:
+      kafka:
+        clientId:
+          type: string
+          const: consent-registry-outbox
+        bindingVersion: 0.5.0
+  consumeDataActShareChanges:
+    action: receive
+    channel:
+      $ref: '#/channels/dataActShareChanged'
+    title: Consume DataActShareChanged events
+    summary: Consumed by EU Data Act sharing audit and telemetry projections.
+    messages:
+      - $ref: '#/channels/dataActShareChanged/messages/DataActShareChanged'
+    bindings:
+      kafka:
+        groupId:
+          type: string
+          enum:
+            - data-act-share-projector
+            - consent-audit-archiver
+        bindingVersion: 0.5.0
+components:
+  securitySchemes:
+    mutualTls:
+      type: X509
+      description: Per-service X.509 mTLS certificate (`KafkaUser`) enforced via Kafka ACLs.
+    saslScram:
+      type: scramSha512
+      description: SASL/SCRAM-SHA-512 over TLS 1.3 for staging/non-mTLS environments.
+  messages:
+    RoamingGrantActive:
+      name: RoamingGrantActive
+      title: RoamingGrantActive Event
+      summary: Published when a roaming consent grant is activated or updated (`RC-GATE-001`).
+      contentType: application/json
+      headers:
+        $ref: '#/components/schemas/KafkaEventHeaders'
+      payload:
+        $ref: '#/components/schemas/RoamingGrantActiveEnvelope'
+      bindings:
+        kafka:
+          key:
+            $ref: '#/components/schemas/GrantKey'
+          schemaIdLocation: header
+          bindingVersion: 0.5.0
+    RoamingGrantRevoked:
+      name: RoamingGrantRevoked
+      title: RoamingGrantRevoked Event
+      summary: Published immediately when a roaming consent grant is revoked (`RC-REV-001`).
+      contentType: application/json
+      headers:
+        $ref: '#/components/schemas/KafkaEventHeaders'
+      payload:
+        $ref: '#/components/schemas/RoamingGrantRevokedEnvelope'
+      bindings:
+        kafka:
+          key:
+            $ref: '#/components/schemas/GrantKey'
+          schemaIdLocation: header
+          bindingVersion: 0.5.0
+    SafeguardChanged:
+      name: SafeguardChanged
+      title: SafeguardChanged Event
+      summary: Published when a DPO cross-border transfer safeguard is created, updated, suspended, or revoked (`RC-GATE-001`, `RC-GATE-003`).
+      contentType: application/json
+      headers:
+        $ref: '#/components/schemas/KafkaEventHeaders'
+      payload:
+        $ref: '#/components/schemas/SafeguardChangedEnvelope'
+      bindings:
+        kafka:
+          key:
+            $ref: '#/components/schemas/SafeguardKey'
+          schemaIdLocation: header
+          bindingVersion: 0.5.0
+    NoticePublished:
+      name: NoticePublished
+      title: NoticePublished Event
+      summary: Published when a new consent notice version becomes active with canonical SHA-256 digest (`RC-CAT-003`).
+      contentType: application/json
+      headers:
+        $ref: '#/components/schemas/KafkaEventHeaders'
+      payload:
+        $ref: '#/components/schemas/NoticePublishedEnvelope'
+      bindings:
+        kafka:
+          key:
+            $ref: '#/components/schemas/NoticeKey'
+          schemaIdLocation: header
+          bindingVersion: 0.5.0
+    RightsRequestChanged:
+      name: RightsRequestChanged
+      title: RightsRequestChanged Event
+      summary: Published when a KVKK Art. 11 data-subject rights request is submitted or resolved.
+      contentType: application/json
+      headers:
+        $ref: '#/components/schemas/KafkaEventHeaders'
+      payload:
+        $ref: '#/components/schemas/RightsRequestChangedEnvelope'
+      bindings:
+        kafka:
+          key:
+            $ref: '#/components/schemas/RightsRequestKey'
+          schemaIdLocation: header
+          bindingVersion: 0.5.0
+    RevocationPropagationStatusChanged:
+      name: RevocationPropagationStatusChanged
+      title: RevocationPropagationStatusChanged Event
+      summary: Published when a roaming-hub revocation propagation task changes delivery status (`RC-REV-002`).
+      contentType: application/json
+      headers:
+        $ref: '#/components/schemas/KafkaEventHeaders'
+      payload:
+        $ref: '#/components/schemas/RevocationPropagationEnvelope'
+      bindings:
+        kafka:
+          key:
+            $ref: '#/components/schemas/PropagationTaskKey'
+          schemaIdLocation: header
+          bindingVersion: 0.5.0
+    GrantEventLogged:
+      name: GrantEventLogged
+      title: GrantEventLogged Event
+      summary: Append-only fact emitted on grant creation, revocation, or expiration for audit archival.
+      contentType: application/json
+      headers:
+        $ref: '#/components/schemas/KafkaEventHeaders'
+      payload:
+        $ref: '#/components/schemas/GrantEventLoggedEnvelope'
+      bindings:
+        kafka:
+          key:
+            $ref: '#/components/schemas/GrantKey'
+          schemaIdLocation: header
+          bindingVersion: 0.5.0
+    DecisionLogged:
+      name: DecisionLogged
+      title: DecisionLogged Event
+      summary: Append-only async audit event emitted by consent-decision PDP for every decision evaluation.
+      contentType: application/json
+      headers:
+        $ref: '#/components/schemas/KafkaEventHeaders'
+      payload:
+        $ref: '#/components/schemas/DecisionLoggedEnvelope'
+      bindings:
+        kafka:
+          key:
+            $ref: '#/components/schemas/DecisionKey'
+          schemaIdLocation: header
+          bindingVersion: 0.5.0
+    GuestAdHocChanged:
+      name: GuestAdHocChanged
+      title: GuestAdHocChanged Event
+      summary: Published when a non-account AFIR guest pre-authorisation or CDR capture changes state (`EV-J3`).
+      contentType: application/json
+      headers:
+        $ref: '#/components/schemas/KafkaEventHeaders'
+      payload:
+        $ref: '#/components/schemas/GuestAdHocChangedEnvelope'
+      bindings:
+        kafka:
+          key:
+            $ref: '#/components/schemas/PreauthKey'
+          schemaIdLocation: header
+          bindingVersion: 0.5.0
+    EudiPidChanged:
+      name: EudiPidChanged
+      title: EudiPidChanged Event
+      summary: Published when an EUDI Wallet PID onboarding binding is created, rejected, or revoked (`EV-J1`).
+      contentType: application/json
+      headers:
+        $ref: '#/components/schemas/KafkaEventHeaders'
+      payload:
+        $ref: '#/components/schemas/EudiPidChangedEnvelope'
+      bindings:
+        kafka:
+          key:
+            $ref: '#/components/schemas/BindingKey'
+          schemaIdLocation: header
+          bindingVersion: 0.5.0
+    DataActShareChanged:
+      name: DataActShareChanged
+      title: DataActShareChanged Event
+      summary: Published when an EU Data Act vehicle-data share is requested, confirmed, or revoked (`EV-J4`).
+      contentType: application/json
+      headers:
+        $ref: '#/components/schemas/KafkaEventHeaders'
+      payload:
+        $ref: '#/components/schemas/DataActShareChangedEnvelope'
+      bindings:
+        kafka:
+          key:
+            $ref: '#/components/schemas/ShareKey'
+          schemaIdLocation: header
+          bindingVersion: 0.5.0
+  schemas:
+    Uuid:
+      type: string
+      format: uuid
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    TenantId:
+      type: string
+      minLength: 3
+      maxLength: 64
+      pattern: '^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$'
+    DriverRef:
+      type: string
+      minLength: 8
+      maxLength: 128
+      pattern: '^drv_[a-zA-Z0-9_-]{6,124}$'
+    VehicleRef:
+      type: string
+      minLength: 8
+      maxLength: 128
+      pattern: '^(veh|vref)[_-][a-zA-Z0-9_-]{6,124}$'
+    HubId:
+      type: string
+      minLength: 2
+      maxLength: 32
+      pattern: '^[a-z0-9][a-z0-9-]{1,31}$'
+    GrantKey:
+      type: string
+      format: uuid
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      description: Compacted topic partition key (`grantId`), never a personal identifier (`ADR-0010`, `ADR-0013`).
+    SafeguardKey:
+      type: string
+      format: uuid
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      description: Compacted topic partition key (`safeguardId`), never a personal identifier.
+    NoticeKey:
+      type: string
+      format: uuid
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      description: Compacted topic partition key (`noticeId`), never a personal identifier.
+    RightsRequestKey:
+      type: string
+      format: uuid
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      description: Compacted topic partition key (`requestId`), never a personal identifier.
+    PropagationTaskKey:
+      type: string
+      format: uuid
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      description: Compacted topic partition key (`taskId`), never a personal identifier.
+    DecisionKey:
+      type: string
+      format: uuid
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      description: Append-only topic partition key (`decisionId`), never a personal identifier.
+    PreauthKey:
+      type: string
+      format: uuid
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      description: Compacted topic partition key (`preauthId`) for non-account guest AFIR sessions (`EV-J3`).
+    BindingKey:
+      type: string
+      format: uuid
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      description: Compacted topic partition key (`bindingId`) for EUDI PID contract bindings (`EV-J1`).
+    ShareKey:
+      type: string
+      format: uuid
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      description: Compacted topic partition key (`shareId`) for EU Data Act vehicle data shares (`EV-J4`).
+    DataClassification:
+      type: string
+      enum:
+        - public
+        - pseudonymous
+      description: Only `public` and `pseudonymous` data classes are permitted on Kafka (`ADR-0013`).
+    PurposeCode:
+      type: string
+      enum:
+        - ROAMING_TOKEN_SYNC
+        - ROAMING_AUTHORIZATION
+        - ROAMING_SESSION_AND_CDR
+        - PNC_CERT_PROVISIONING
+        - ROAMING_TARIFF_AND_BILLING
+    DataCategory:
+      type: string
+      enum:
+        - TOKEN_UID
+        - EMAID_CONTRACT_REF
+        - EVCO_ID
+        - CHARGING_SESSION_REF
+        - CDR_SETTLEMENT_DATA
+        - VEHICLE_BINDING_REF
+    ConsentSource:
+      type: string
+      enum:
+        - MOBILE_APP
+        - WEB_PORTAL
+        - EDEVLET_BRIDGE
+        - DPO_CONSOLE
+    NoticeStatus:
+      type: string
+      enum:
+        - ACTIVE
+        - SUPERSEDED
+        - WITHDRAWN
+    RightsRequestType:
+      type: string
+      enum:
+        - ACCESS
+        - EXPORT
+        - RECTIFICATION
+        - ERASURE
+        - WITHDRAWAL
+        - OBJECTION
+        - RESTRICTION
+    RightsRequestStatus:
+      type: string
+      enum:
+        - OPEN
+        - IN_PROGRESS
+        - RESOLVED
+        - SUBMITTED
+        - IN_REVIEW
+        - FULFILLED
+        - PARTIALLY_FULFILLED
+        - REJECTED
+    PropagationStatus:
+      type: string
+      enum:
+        - PENDING
+        - DELIVERED
+        - FAILED_RETRYABLE
+        - DEAD_LETTER
+    RevocationReasonCode:
+      type: string
+      enum:
+        - USER_WITHDREW_CONSENT
+        - DPO_ORDER
+        - UPSTREAM_EDEVLET_REVOKED
+        - VEHICLE_SOLD
+        - TENANT_TERMINATED
+    KafkaEventHeaders:
+      type: object
+      description: CloudEvents-aligned Kafka header envelope defined by `ADR-0010`.
+      additionalProperties: false
+      required:
+        - ce_id
+        - ce_specversion
+        - ce_type
+        - ce_source
+        - ce_time
+        - ce_subject
+        - traceparent
+        - correlationid
+        - dataclass
+        - tenant_id
+      properties:
+        ce_id:
+          $ref: '#/components/schemas/Uuid'
+          description: Globally unique event idempotency key.
+        ce_specversion:
+          type: string
+          const: '1.0'
+        ce_type:
+          type: string
+          enum:
+            - ev.consent.roaming-grant-active.v1
+            - ev.consent.roaming-grant-revoked.v1
+            - ev.consent.safeguard-changed.v1
+            - ev.consent.notice-published.v1
+            - ev.consent.rights-request-changed.v1
+            - ev.consent.revocation-propagation.v1
+            - ev.consent.grant-event-logged.v1
+            - ev.consent.decision-logged.v1
+            - ev.consent.guest-adhoc-changed.v1
+            - ev.consent.eudi-pid-changed.v1
+            - ev.consent.data-act-share-changed.v1
+        ce_source:
+          type: string
+          enum:
+            - urn:evpnc:service:consent-registry
+            - urn:evpnc:service:consent-decision
+        ce_time:
+          type: string
+          format: date-time
+        ce_subject:
+          $ref: '#/components/schemas/Uuid'
+          description: Aggregate identifier (`grantId` or `safeguardId`).
+        traceparent:
+          type: string
+          pattern: '^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$'
+        correlationid:
+          type: string
+          minLength: 8
+          maxLength: 128
+        mandateid:
+          type:
+            - string
+            - 'null'
+          pattern: '^mnd-[0-9a-f]{8}$'
+          description: Optional agent delegation mandate reference emitted when an autonomous agent acts (`CON-39`).
+        dataclass:
+          $ref: '#/components/schemas/DataClassification'
+        tenant_id:
+          $ref: '#/components/schemas/TenantId'
+        expires:
+          type:
+            - string
+            - 'null'
+          format: date-time
+    RoamingGrantActiveEnvelope:
+      type: object
+      description: Envelope wrapping a `RoamingGrantActive` event payload.
+      additionalProperties: false
+      required:
+        - eventId
+        - eventType
+        - eventVersion
+        - specVersion
+        - occurredAt
+        - source
+        - subject
+        - tenantId
+        - correlationId
+        - dataClassification
+        - payload
+      properties:
+        eventId:
+          $ref: '#/components/schemas/Uuid'
+        eventType:
+          type: string
+          const: RoamingGrantActive
+        eventVersion:
+          type: integer
+          minimum: 1
+        specVersion:
+          type: string
+          const: '1.0'
+        occurredAt:
+          type: string
+          format: date-time
+        source:
+          type: string
+          const: urn:evpnc:service:consent-registry
+        subject:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        correlationId:
+          type: string
+          minLength: 8
+          maxLength: 128
+        dataClassification:
+          type: string
+          const: pseudonymous
+        payload:
+          $ref: '#/components/schemas/RoamingGrantActivePayload'
+    RoamingGrantActivePayload:
+      type: object
+      additionalProperties: false
+      required:
+        - grantId
+        - tenantId
+        - version
+        - driverRef
+        - hubId
+        - purposes
+        - dataCategories
+        - safeguardId
+        - source
+        - receiptId
+        - grantedAt
+        - expiresAt
+      properties:
+        grantId:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        version:
+          type: integer
+          minimum: 1
+        driverRef:
+          $ref: '#/components/schemas/DriverRef'
+        hubId:
+          $ref: '#/components/schemas/HubId'
+        purposes:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/PurposeCode'
+        dataCategories:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/DataCategory'
+        safeguardId:
+          $ref: '#/components/schemas/Uuid'
+        source:
+          $ref: '#/components/schemas/ConsentSource'
+        receiptId:
+          $ref: '#/components/schemas/Uuid'
+        grantedAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+    RoamingGrantRevokedEnvelope:
+      type: object
+      description: Envelope wrapping a `RoamingGrantRevoked` event payload (`RC-REV-001`).
+      additionalProperties: false
+      required:
+        - eventId
+        - eventType
+        - eventVersion
+        - specVersion
+        - occurredAt
+        - source
+        - subject
+        - tenantId
+        - correlationId
+        - dataClassification
+        - payload
+      properties:
+        eventId:
+          $ref: '#/components/schemas/Uuid'
+        eventType:
+          type: string
+          const: RoamingGrantRevoked
+        eventVersion:
+          type: integer
+          minimum: 1
+        specVersion:
+          type: string
+          const: '1.0'
+        occurredAt:
+          type: string
+          format: date-time
+        source:
+          type: string
+          const: urn:evpnc:service:consent-registry
+        subject:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        correlationId:
+          type: string
+          minLength: 8
+          maxLength: 128
+        dataClassification:
+          type: string
+          const: pseudonymous
+        payload:
+          $ref: '#/components/schemas/RoamingGrantRevokedPayload'
+    RoamingGrantRevokedPayload:
+      type: object
+      additionalProperties: false
+      required:
+        - grantId
+        - tenantId
+        - version
+        - driverRef
+        - hubId
+        - purposes
+        - reasonCode
+        - initiatedBy
+        - receiptId
+        - revokedAt
+        - propagationDeadlineAt
+        - requiresTokenInvalidation
+        - requiresPncPoolRemoval
+      properties:
+        grantId:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        version:
+          type: integer
+          minimum: 2
+          description: Monotonically incremented grant version upon revocation so compacted consumers reject stale state.
+        driverRef:
+          $ref: '#/components/schemas/DriverRef'
+        hubId:
+          $ref: '#/components/schemas/HubId'
+        purposes:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/PurposeCode'
+        reasonCode:
+          type: string
+          enum:
+            - USER_WITHDREW_CONSENT
+            - DPO_ORDER
+            - UPSTREAM_EDEVLET_REVOKED
+            - VEHICLE_SOLD
+            - TENANT_TERMINATED
+        initiatedBy:
+          type: string
+          enum:
+            - DATA_SUBJECT
+            - DPO
+            - EDEVLET_BRIDGE
+            - SYSTEM
+        receiptId:
+          $ref: '#/components/schemas/Uuid'
+        revokedAt:
+          type: string
+          format: date-time
+        propagationDeadlineAt:
+          type: string
+          format: date-time
+          description: Maximum propagation timestamp (`revokedAt + 15m` per `RC-REV-002`).
+        requiresTokenInvalidation:
+          type: boolean
+        requiresPncPoolRemoval:
+          type: boolean
+    SafeguardChangedEnvelope:
+      type: object
+      description: Envelope wrapping a `SafeguardChanged` event payload.
+      additionalProperties: false
+      required:
+        - eventId
+        - eventType
+        - eventVersion
+        - specVersion
+        - occurredAt
+        - source
+        - subject
+        - tenantId
+        - correlationId
+        - dataClassification
+        - payload
+      properties:
+        eventId:
+          $ref: '#/components/schemas/Uuid'
+        eventType:
+          type: string
+          const: SafeguardChanged
+        eventVersion:
+          type: integer
+          minimum: 1
+        specVersion:
+          type: string
+          const: '1.0'
+        occurredAt:
+          type: string
+          format: date-time
+        source:
+          type: string
+          const: urn:evpnc:service:consent-registry
+        subject:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        correlationId:
+          type: string
+          minLength: 8
+          maxLength: 128
+        dataClassification:
+          type: string
+          const: public
+        payload:
+          $ref: '#/components/schemas/SafeguardChangedPayload'
+    SafeguardChangedPayload:
+      type: object
+      additionalProperties: false
+      required:
+        - safeguardId
+        - tenantId
+        - version
+        - hubId
+        - destinationCountry
+        - mechanism
+        - status
+        - changeType
+        - boardNotificationRef
+        - boardNotificationDate
+        - effectiveFrom
+        - expiresAt
+        - changedAt
+      properties:
+        safeguardId:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        version:
+          type: integer
+          minimum: 1
+        hubId:
+          $ref: '#/components/schemas/HubId'
+        destinationCountry:
+          type: string
+          pattern: '^[A-Z]{2}$'
+        mechanism:
+          type: string
+          enum:
+            - KVKK_ADEQUACY_DECISION
+            - KVKK_STANDARD_CONTRACT
+            - KVKK_BINDING_CORPORATE_RULES
+            - KVKK_BOARD_AUTHORIZATION
+        status:
+          type: string
+          enum:
+            - ACTIVE
+            - PENDING_NOTIFICATION
+            - SUSPENDED
+            - EXPIRED
+            - REVOKED
+        changeType:
+          type: string
+          enum:
+            - CREATED
+            - ACTIVATED
+            - SUSPENDED
+            - EXPIRED
+            - REVOKED
+            - NOTIFICATION_UPDATED
+        boardNotificationRef:
+          type:
+            - string
+            - 'null'
+        boardNotificationDate:
+          type:
+            - string
+            - 'null'
+          format: date
+        effectiveFrom:
+          type: string
+          format: date-time
+        expiresAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+        changedAt:
+          type: string
+          format: date-time
+    NoticePublishedEnvelope:
+      type: object
+      description: Envelope wrapping a `NoticePublished` event payload.
+      additionalProperties: false
+      required:
+        - eventId
+        - eventType
+        - eventVersion
+        - specVersion
+        - occurredAt
+        - source
+        - subject
+        - tenantId
+        - correlationId
+        - dataClassification
+        - payload
+      properties:
+        eventId:
+          $ref: '#/components/schemas/Uuid'
+        eventType:
+          type: string
+          const: NoticePublished
+        eventVersion:
+          type: integer
+          minimum: 1
+        specVersion:
+          type: string
+          const: '1.0'
+        occurredAt:
+          type: string
+          format: date-time
+        source:
+          type: string
+          const: urn:evpnc:service:consent-registry
+        subject:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        correlationId:
+          type: string
+          minLength: 8
+          maxLength: 128
+        dataClassification:
+          type: string
+          const: public
+        payload:
+          $ref: '#/components/schemas/NoticePublishedPayload'
+    NoticePublishedPayload:
+      type: object
+      additionalProperties: false
+      required:
+        - noticeId
+        - tenantId
+        - purposeCode
+        - noticeVersion
+        - language
+        - contentHash
+        - status
+        - publishedAt
+      properties:
+        noticeId:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        purposeCode:
+          $ref: '#/components/schemas/PurposeCode'
+        noticeVersion:
+          type: string
+          pattern: '^v?[0-9]+\.[0-9]+\.[0-9]+$'
+        language:
+          type: string
+          pattern: '^[a-z]{2}(-[A-Z]{2})?$'
+        contentHash:
+          type: string
+          pattern: '^(sha256:)?[a-f0-9]{64}$'
+        status:
+          $ref: '#/components/schemas/NoticeStatus'
+        publishedAt:
+          type: string
+          format: date-time
+    RightsRequestChangedEnvelope:
+      type: object
+      description: Envelope wrapping a `RightsRequestChanged` event payload.
+      additionalProperties: false
+      required:
+        - eventId
+        - eventType
+        - eventVersion
+        - specVersion
+        - occurredAt
+        - source
+        - subject
+        - tenantId
+        - correlationId
+        - dataClassification
+        - payload
+      properties:
+        eventId:
+          $ref: '#/components/schemas/Uuid'
+        eventType:
+          type: string
+          const: RightsRequestChanged
+        eventVersion:
+          type: integer
+          minimum: 1
+        specVersion:
+          type: string
+          const: '1.0'
+        occurredAt:
+          type: string
+          format: date-time
+        source:
+          type: string
+          const: urn:evpnc:service:consent-registry
+        subject:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        correlationId:
+          type: string
+          minLength: 8
+          maxLength: 128
+        dataClassification:
+          type: string
+          const: pseudonymous
+        payload:
+          $ref: '#/components/schemas/RightsRequestChangedPayload'
+    RightsRequestChangedPayload:
+      type: object
+      additionalProperties: false
+      required:
+        - requestId
+        - tenantId
+        - version
+        - driverRef
+        - rightType
+        - status
+        - revokedGrantIds
+        - targetDueAt
+        - legalDueAt
+        - changedAt
+      properties:
+        requestId:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        version:
+          type: integer
+          minimum: 1
+        driverRef:
+          $ref: '#/components/schemas/DriverRef'
+        rightType:
+          $ref: '#/components/schemas/RightsRequestType'
+        status:
+          $ref: '#/components/schemas/RightsRequestStatus'
+        revokedGrantIds:
+          type: array
+          items:
+            $ref: '#/components/schemas/Uuid'
+        targetDueAt:
+          type: string
+          format: date-time
+        legalDueAt:
+          type: string
+          format: date-time
+        changedAt:
+          type: string
+          format: date-time
+    RevocationPropagationEnvelope:
+      type: object
+      description: Envelope wrapping a `RevocationPropagationStatusChanged` event payload (`RC-REV-002`).
+      additionalProperties: false
+      required:
+        - eventId
+        - eventType
+        - eventVersion
+        - specVersion
+        - occurredAt
+        - source
+        - subject
+        - tenantId
+        - correlationId
+        - dataClassification
+        - payload
+      properties:
+        eventId:
+          $ref: '#/components/schemas/Uuid'
+        eventType:
+          type: string
+          const: RevocationPropagationStatusChanged
+        eventVersion:
+          type: integer
+          minimum: 1
+        specVersion:
+          type: string
+          const: '1.0'
+        occurredAt:
+          type: string
+          format: date-time
+        source:
+          type: string
+          const: urn:evpnc:service:consent-registry
+        subject:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        correlationId:
+          type: string
+          minLength: 8
+          maxLength: 128
+        dataClassification:
+          type: string
+          const: pseudonymous
+        payload:
+          $ref: '#/components/schemas/RevocationPropagationPayload'
+    RevocationPropagationPayload:
+      type: object
+      additionalProperties: false
+      required:
+        - taskId
+        - tenantId
+        - grantId
+        - grantVersion
+        - driverRef
+        - hubId
+        - purposeCode
+        - reasonCode
+        - status
+        - attemptCount
+        - dueAt
+        - deliveredAt
+        - changedAt
+      properties:
+        taskId:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        grantId:
+          $ref: '#/components/schemas/Uuid'
+        grantVersion:
+          type: integer
+          minimum: 2
+        driverRef:
+          $ref: '#/components/schemas/DriverRef'
+        hubId:
+          $ref: '#/components/schemas/HubId'
+        purposeCode:
+          $ref: '#/components/schemas/PurposeCode'
+        reasonCode:
+          $ref: '#/components/schemas/RevocationReasonCode'
+        status:
+          $ref: '#/components/schemas/PropagationStatus'
+        attemptCount:
+          type: integer
+          minimum: 0
+        dueAt:
+          type: string
+          format: date-time
+        deliveredAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+        changedAt:
+          type: string
+          format: date-time
+    GrantEventLoggedEnvelope:
+      type: object
+      description: Envelope wrapping an append-only `GrantEventLogged` audit transition payload.
+      additionalProperties: false
+      required:
+        - eventId
+        - eventType
+        - eventVersion
+        - specVersion
+        - occurredAt
+        - source
+        - subject
+        - tenantId
+        - correlationId
+        - dataClassification
+        - payload
+      properties:
+        eventId:
+          $ref: '#/components/schemas/Uuid'
+        eventType:
+          type: string
+          const: GrantEventLogged
+        eventVersion:
+          type: integer
+          minimum: 1
+        specVersion:
+          type: string
+          const: '1.0'
+        occurredAt:
+          type: string
+          format: date-time
+        source:
+          type: string
+          const: urn:evpnc:service:consent-registry
+        subject:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        correlationId:
+          type: string
+          minLength: 8
+          maxLength: 128
+        dataClassification:
+          type: string
+          const: pseudonymous
+        payload:
+          $ref: '#/components/schemas/GrantEventLoggedPayload'
+    GrantEventLoggedPayload:
+      type: object
+      additionalProperties: false
+      required:
+        - grantId
+        - tenantId
+        - version
+        - driverRef
+        - hubId
+        - purposes
+        - dataCategories
+        - transitionType
+        - receiptId
+        - occurredAt
+      properties:
+        grantId:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        version:
+          type: integer
+          minimum: 1
+        driverRef:
+          $ref: '#/components/schemas/DriverRef'
+        hubId:
+          $ref: '#/components/schemas/HubId'
+        purposes:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/PurposeCode'
+        dataCategories:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/DataCategory'
+        transitionType:
+          type: string
+          enum:
+            - CREATED
+            - REVOKED
+            - EXPIRED
+        reasonCode:
+          type:
+            - string
+            - 'null'
+        receiptId:
+          $ref: '#/components/schemas/Uuid'
+        occurredAt:
+          type: string
+          format: date-time
+    DecisionLoggedEnvelope:
+      type: object
+      description: Envelope wrapping an append-only `DecisionLogged` PDP evaluation audit payload.
+      additionalProperties: false
+      required:
+        - eventId
+        - eventType
+        - eventVersion
+        - specVersion
+        - occurredAt
+        - source
+        - subject
+        - tenantId
+        - correlationId
+        - dataClassification
+        - payload
+      properties:
+        eventId:
+          $ref: '#/components/schemas/Uuid'
+        eventType:
+          type: string
+          const: DecisionLogged
+        eventVersion:
+          type: integer
+          minimum: 1
+        specVersion:
+          type: string
+          const: '1.0'
+        occurredAt:
+          type: string
+          format: date-time
+        source:
+          type: string
+          const: urn:evpnc:service:consent-decision
+        subject:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        correlationId:
+          type: string
+          minLength: 8
+          maxLength: 128
+        dataClassification:
+          type: string
+          const: pseudonymous
+        payload:
+          $ref: '#/components/schemas/DecisionLoggedPayload'
+    DecisionLoggedPayload:
+      type: object
+      additionalProperties: false
+      required:
+        - decisionId
+        - tenantId
+        - driverRef
+        - hubId
+        - purposeCode
+        - requestedDataCategories
+        - outcome
+        - reasonCode
+        - reasonDetail
+        - ttlSeconds
+        - failClosed
+        - grantId
+        - safeguardId
+        - policyVersion
+        - evaluatedAt
+        - expiresAt
+      properties:
+        decisionId:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        driverRef:
+          $ref: '#/components/schemas/DriverRef'
+        hubId:
+          $ref: '#/components/schemas/HubId'
+        purposeCode:
+          $ref: '#/components/schemas/PurposeCode'
+        requestedDataCategories:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/DataCategory'
+        outcome:
+          type: string
+          enum:
+            - PERMIT
+            - DENY
+        reasonCode:
+          type: string
+          enum:
+            - GRANT_AND_SAFEGUARD_VALID
+            - NO_ACTIVE_GRANT
+            - GRANT_REVOKED
+            - GRANT_EXPIRED
+            - PURPOSE_NOT_CONSENTED
+            - DATA_CATEGORY_NOT_CONSENTED
+            - NO_VALID_SAFEGUARD
+            - SAFEGUARD_SUSPENDED
+            - SAFEGUARD_EXPIRED
+            - TENANT_MISMATCH
+            - STALE_CACHE_FAIL_CLOSED
+            - PDP_UNAVAILABLE_FAIL_CLOSED
+            - UPSTREAM_CONFLICT_RESTRICTIVE
+        reasonDetail:
+          type: string
+          minLength: 1
+          maxLength: 512
+        ttlSeconds:
+          type: integer
+          minimum: 0
+          maximum: 900
+        failClosed:
+          type: boolean
+        grantId:
+          type:
+            - string
+            - 'null'
+          pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        safeguardId:
+          type:
+            - string
+            - 'null'
+          pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        policyVersion:
+          type: string
+          pattern: '^v[0-9]+\.[0-9]+\.[0-9]+$'
+        evaluatedAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+    GuestAdHocChangedEnvelope:
+      type: object
+      description: Envelope wrapping a `GuestAdHocChanged` event payload (`EV-J3`).
+      additionalProperties: false
+      required:
+        - eventId
+        - eventType
+        - eventVersion
+        - specVersion
+        - occurredAt
+        - source
+        - subject
+        - tenantId
+        - correlationId
+        - dataClassification
+        - payload
+      properties:
+        eventId:
+          $ref: '#/components/schemas/Uuid'
+        eventType:
+          type: string
+          const: GuestAdHocChanged
+        eventVersion:
+          type: integer
+          minimum: 1
+        specVersion:
+          type: string
+          const: '1.0'
+        occurredAt:
+          type: string
+          format: date-time
+        source:
+          type: string
+          const: urn:evpnc:service:consent-registry
+        subject:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        correlationId:
+          type: string
+          minLength: 8
+          maxLength: 128
+        dataClassification:
+          type: string
+          const: pseudonymous
+        payload:
+          $ref: '#/components/schemas/GuestAdHocChangedPayload'
+    GuestAdHocChangedPayload:
+      type: object
+      additionalProperties: false
+      required:
+        - preauthId
+        - quoteId
+        - evseUid
+        - paymentId
+        - status
+        - authorizedAmountMinor
+        - capturedAmountMinor
+        - currency
+        - legalBasis
+        - accountRequired
+        - eventType
+      properties:
+        preauthId:
+          $ref: '#/components/schemas/Uuid'
+        quoteId:
+          $ref: '#/components/schemas/Uuid'
+        evseUid:
+          type: string
+          minLength: 3
+          maxLength: 64
+        paymentId:
+          type: string
+          minLength: 6
+          maxLength: 64
+        status:
+          type: string
+          enum:
+            - AUTHORIZED
+            - CAPTURED
+            - RELEASED
+            - DECLINED
+        authorizedAmountMinor:
+          type: integer
+          minimum: 0
+        capturedAmountMinor:
+          type: integer
+          minimum: 0
+        currency:
+          type: string
+          enum:
+            - TRY
+            - EUR
+            - AED
+        legalBasis:
+          type: string
+          const: AFIR_AD_HOC_STATUTORY
+        accountRequired:
+          type: boolean
+          const: false
+        eventType:
+          type: string
+          minLength: 4
+          maxLength: 64
+    EudiPidChangedEnvelope:
+      type: object
+      description: Envelope wrapping an `EudiPidChanged` event payload (`EV-J1`).
+      additionalProperties: false
+      required:
+        - eventId
+        - eventType
+        - eventVersion
+        - specVersion
+        - occurredAt
+        - source
+        - subject
+        - tenantId
+        - correlationId
+        - dataClassification
+        - payload
+      properties:
+        eventId:
+          $ref: '#/components/schemas/Uuid'
+        eventType:
+          type: string
+          const: EudiPidChanged
+        eventVersion:
+          type: integer
+          minimum: 1
+        specVersion:
+          type: string
+          const: '1.0'
+        occurredAt:
+          type: string
+          format: date-time
+        source:
+          type: string
+          const: urn:evpnc:service:consent-registry
+        subject:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        correlationId:
+          type: string
+          minLength: 8
+          maxLength: 128
+        dataClassification:
+          type: string
+          const: pseudonymous
+        payload:
+          $ref: '#/components/schemas/EudiPidChangedPayload'
+    EudiPidChangedPayload:
+      type: object
+      additionalProperties: false
+      required:
+        - bindingId
+        - driverRef
+        - emaid
+        - pidIssuerId
+        - pidCredentialHash
+        - holderJwkThumbprint
+        - assuranceLevel
+        - legalBasis
+        - status
+        - eventType
+      properties:
+        bindingId:
+          $ref: '#/components/schemas/Uuid'
+        driverRef:
+          $ref: '#/components/schemas/DriverRef'
+        emaid:
+          type: string
+          minLength: 6
+          maxLength: 32
+        pidIssuerId:
+          type: string
+          minLength: 2
+          maxLength: 128
+        pidCredentialHash:
+          type: string
+          minLength: 16
+          maxLength: 128
+        holderJwkThumbprint:
+          type: string
+          minLength: 16
+          maxLength: 128
+        assuranceLevel:
+          type: string
+          minLength: 2
+          maxLength: 32
+        legalBasis:
+          type: string
+          enum:
+            - EIDAS_2_ARF_PID_ONBOARDING
+        status:
+          type: string
+          enum:
+            - BOUND
+            - REJECTED
+            - REVOKED
+        eventType:
+          type: string
+          minLength: 4
+          maxLength: 64
+        rejectionReasonCode:
+          type:
+            - string
+            - 'null'
+        mandateId:
+          type:
+            - string
+            - 'null'
+    DataActShareChangedEnvelope:
+      type: object
+      description: Envelope wrapping a `DataActShareChanged` event payload (`EV-J4`).
+      additionalProperties: false
+      required:
+        - eventId
+        - eventType
+        - eventVersion
+        - specVersion
+        - occurredAt
+        - source
+        - subject
+        - tenantId
+        - correlationId
+        - dataClassification
+        - payload
+      properties:
+        eventId:
+          $ref: '#/components/schemas/Uuid'
+        eventType:
+          type: string
+          const: DataActShareChanged
+        eventVersion:
+          type: integer
+          minimum: 1
+        specVersion:
+          type: string
+          const: '1.0'
+        occurredAt:
+          type: string
+          format: date-time
+        source:
+          type: string
+          const: urn:evpnc:service:consent-registry
+        subject:
+          $ref: '#/components/schemas/Uuid'
+        tenantId:
+          $ref: '#/components/schemas/TenantId'
+        correlationId:
+          type: string
+          minLength: 8
+          maxLength: 128
+        dataClassification:
+          type: string
+          const: pseudonymous
+        payload:
+          $ref: '#/components/schemas/DataActShareChangedPayload'
+    DataActShareChangedPayload:
+      type: object
+      additionalProperties: false
+      required:
+        - shareId
+        - driverRef
+        - vehicleRef
+        - recipientId
+        - grantId
+        - status
+        - eventType
+        - dataCategories
+      properties:
+        shareId:
+          $ref: '#/components/schemas/Uuid'
+        driverRef:
+          $ref: '#/components/schemas/DriverRef'
+        vehicleRef:
+          $ref: '#/components/schemas/VehicleRef'
+        recipientId:
+          type: string
+          minLength: 2
+          maxLength: 128
+        grantId:
+          $ref: '#/components/schemas/Uuid'
+        status:
+          type: string
+          enum:
+            - PENDING_CONFIRMATION
+            - ACTIVE
+            - REVOKED
+            - EXPIRED
+        eventType:
+          type: string
+          minLength: 4
+          maxLength: 64
+        dataCategories:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/DataCategory'
+        mandateId:
+          type:
+            - string
+            - 'null'

@@ -11,14 +11,24 @@ Part of the **EV Owners Roaming Consent** project: a central, neutral consent re
 - **Operator Console (`com.evpnc.consent.decision.web`)**: `GET /` redirects same-origin to `/operator/`, providing an operator sign-in and P0 consented charging session + receipt runner.
 - **Bounded TTL/LRU Cache & Fail-Closed Evaluation (`cache`, `service`)**: `BoundedDecisionCache` caches `ALLOW` decisions up to `min(ttl, grantExpiry, safeguardExpiry, 900s)` and evicts immediately on revocation; `DENY` is never cached (`Cache-Control: no-store`).
 - **REST Endpoints (`api`)**:
-  - `POST /v1/decisions/evaluate` (canonical OpenAPI 3.1 path + `POST /v1/decisions:evaluate` alias)
-  - `POST /v1/grants`, `GET /v1/grants/{grantId}/receipt`, `POST /v1/sessions/authorize`
+  - `POST /v1/decisions/evaluate` (canonical OpenAPI 3.1 path + `POST /v1/decisions:evaluate` alias, propagating `X-Mandate-Id` into `ev.consent.decision-logged.v1` CloudEvents `mandateid`)
+  - `POST /v1/grants`, `GET /v1/grants/{grantId}/receipt`, `POST /v1/sessions/authorize` (honoring `Idempotency-Key` + `X-Mandate-Id`)
   - `POST /v1/projections/grants`, `POST /v1/projections/safeguards`
   - `/actuator/health`, `/actuator/health/liveness`, `/actuator/health/readiness`
 
 ## Tech Stack
 
-- Java 26 (`JavaLanguageVersion.of(26)`), Spring Boot `4.1.2`, Gradle `9.8.2`, Nimbus JOSE+JWT `10.11`, PostgreSQL `17.11`, Redis `8.6.9`, Checkstyle (`maxWarnings = 0`), JaCoCo (`>= 85%`), zero Kotlin (`ADR-0012 rev 0.4`).
+- Java 25 LTS (`options.release.set(25)`), Spring Boot `4.1.2`, Gradle `9.8.2`, Nimbus JOSE+JWT `10.11`, PostgreSQL `17.11`, Redis `8.6.9`, Checkstyle (`maxWarnings = 0`), JaCoCo (`>= 85%`), zero Kotlin (`ADR-0012 rev 0.4`).
+
+## Exposed Services, PoV & ASP Registration (`COPUR/Api-Souq-Plus`)
+
+- **Point of View (PoV)**: Fail-closed roaming PDP sub-50 ms authorization boundary for EV-J1..EV-J4 journeys within the bounded EV PnC consent context (`p95 <= 50 ms`, no cross-family runtime coupling).
+- **ASP Registration**: Registered in-repo via [`api-manifest.yaml`](api-manifest.yaml) targeting `COPUR/Api-Souq-Plus` (`serviceId: ev-pnc-consent-decision`, OpenAPI 3.1.0 [`openapi/consent-v1.yaml`](openapi/consent-v1.yaml), AsyncAPI 3.0.0 [`asyncapi/roaming-consent-events-v1.yaml`](asyncapi/roaming-consent-events-v1.yaml)).
+- **BDAT Architecture Vision**:
+  - **Business**: Autonomous EV-J1..J4 consent & spend-cap gating under KVKK Art. 9 safeguards (`EV-KPI-02`).
+  - **Data**: Pseudonymous read-model projections (`ConsentReadModelStore`, `PostgresRedisConsentStore`) + bounded idempotency & L1/L2 decision caches (`CON_DECISION_IDEMPOTENCY_*`).
+  - **Application**: Stateless fail-closed PDP (`ConsentDecisionService`), transactional outbox (`AsyncDecisionAuditSink`, `mandateid` CloudEvents), and idempotent grant/session REST boundary.
+  - **Technology**: Twelve-Factor JVM container on Java 25 LTS with RS256 JWKS auth, PostgreSQL outbox, Redis L2/spend-cap atomic scripts, and Kafka event consumers/relay.
 
 ## Local Twelve-Factor Stack & Tests
 

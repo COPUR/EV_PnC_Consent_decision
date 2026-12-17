@@ -28,9 +28,14 @@ public record DecisionLoggedEvent(
     }
 
     public static DecisionLoggedEvent fromDecision(DecisionResponse d, String traceparent) {
+        return fromDecision(d, traceparent, null);
+    }
+
+    public static DecisionLoggedEvent fromDecision(
+            DecisionResponse d, String traceparent, String explicitMandateId) {
         UUID eventId = DeterministicEventId.forDecisionLogged(d.tenantId(), d.decisionId());
         String safeTp = resolveTraceparent(traceparent);
-        String mandateId = d.grantId() != null ? "mnd-" + d.grantId().toString().substring(0, 8) : "none";
+        String mandateId = resolveMandateId(explicitMandateId, d);
         Map<String, String> ceHeaders = Map.ofEntries(
                 Map.entry("ce_id", eventId.toString()), Map.entry("ce_specversion", SPEC_VERSION),
                 Map.entry("ce_type", TOPIC), Map.entry("ce_source", CE_SOURCE),
@@ -44,6 +49,13 @@ public record DecisionLoggedEvent(
                 d.failClosed(), d.grantId(), d.safeguardId(), d.policyVersion(), d.evaluatedAt(), d.expiresAt());
         return new DecisionLoggedEvent(ceHeaders, eventId, "DecisionLogged", 1, SPEC_VERSION, d.evaluatedAt(),
                 CE_SOURCE, d.decisionId(), d.tenantId(), d.correlationId(), DATA_CLASSIFICATION, body, null);
+    }
+
+    private static String resolveMandateId(String explicitMandateId, DecisionResponse d) {
+        if (explicitMandateId != null && !explicitMandateId.isBlank()) {
+            return explicitMandateId.trim();
+        }
+        return d.grantId() != null ? "mnd-" + d.grantId().toString().substring(0, 8) : "none";
     }
 
     private static String resolveTraceparent(String traceparent) {
