@@ -31,7 +31,7 @@ jobs:
       pull-requests: write # merge
       statuses: write # publish the ci-approver verdict
       checks: read
-    uses: COPUR/EV_PNC_infra-modules/.github/workflows/ci-approver.yml@f00e29f8dac1ac64220e071509e8bd3d220c6e66 # EV_PNC_infra-modules
+    uses: COPUR/EV_PNC_infra-modules/.github/workflows/ci-approver.yml@b9869aa64b958791b02b8bd5b449d4e1fdb5c6fd # EV_PNC_infra-modules
     with:
-      approver-ref: f00e29f8dac1ac64220e071509e8bd3d220c6e66 # same commit as above; selects the script the workflow runs
+      approver-ref: b9869aa64b958791b02b8bd5b449d4e1fdb5c6fd # same commit as above; selects the script the workflow runs
       required-checks: "review / verdict" # the CI review agent must approve first
