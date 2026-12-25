@@ -41,6 +41,8 @@ KafkaOutboxPublisherTest | PASS
 OutboxRelayServiceTest | PASS
 DecisionOutboxControllerTest | PASS
 AsyncDecisionAuditSinkTest | PASS
+ConGherkinCucumberRunnerTest | PASS
+ConGherkinRunnerLockedTest | PASS
 
 [registry-cumulative-suites]
 SmokeTest | PASS
