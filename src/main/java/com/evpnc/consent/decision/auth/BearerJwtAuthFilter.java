@@ -167,19 +167,74 @@ public class BearerJwtAuthFilter extends OncePerRequestFilter {
         }
 
         String headerTenant = request.getHeader(DecisionController.HEADER_TENANT_ID);
+        String normalizedHeader = headerTenant == null ? "" : headerTenant.trim().toLowerCase(Locale.ROOT);
         Object claimTenantObj = claims.getClaim("tenant_id");
-        if (headerTenant != null && !headerTenant.isBlank()) {
-            String claimTenant = claimTenantObj == null
-                    ? ""
-                    : String.valueOf(claimTenantObj).trim().toLowerCase(Locale.ROOT);
-            if (claimTenant.isBlank() || !claimTenant.equals(headerTenant.trim().toLowerCase(Locale.ROOT))) {
+        String normalizedClaim = claimTenantObj == null
+                ? ""
+                : String.valueOf(claimTenantObj).trim().toLowerCase(Locale.ROOT);
+
+        String resolvedTenant;
+        if (!normalizedClaim.isEmpty()) {
+            if (!isValidTenantId(normalizedClaim)) {
+                writeProblem(request, response, HttpStatus.FORBIDDEN, "INVALID_TENANT_ID",
+                        "Authenticated token tenant_id is malformed", false);
+                return;
+            }
+            if (!normalizedHeader.isEmpty() && !normalizedClaim.equals(normalizedHeader)) {
                 writeProblem(request, response, HttpStatus.FORBIDDEN, "TENANT_MISMATCH",
                         "Authenticated token tenant_id does not match X-Tenant-Id header", false);
                 return;
             }
+            resolvedTenant = normalizedClaim;
+        } else if (!normalizedHeader.isEmpty()) {
+            if (!isValidTenantId(normalizedHeader)) {
+                writeProblem(request, response, HttpStatus.FORBIDDEN, "INVALID_TENANT_ID",
+                        "X-Tenant-Id header is malformed", false);
+                return;
+            }
+            if (!hasTenantMembership(claims, normalizedHeader)) {
+                writeProblem(request, response, HttpStatus.FORBIDDEN, "TENANT_MEMBERSHIP_DENIED",
+                        "Authenticated subject is not a member of the requested tenant", false);
+                return;
+            }
+            resolvedTenant = normalizedHeader;
+        } else {
+            writeProblem(request, response, HttpStatus.FORBIDDEN, "TENANT_REQUIRED",
+                    "Authenticated request must provide a valid tenant_id claim or verified X-Tenant-Id", false);
+            return;
         }
 
-        filterChain.doFilter(request, response);
+        TenantContextHolder.setTenantId(resolvedTenant);
+        try {
+            filterChain.doFilter(request, response);
+        } finally {
+            TenantContextHolder.clear();
+        }
+    }
+
+    private static boolean isValidTenantId(String candidate) {
+        if (candidate == null || candidate.length() < 3 || candidate.length() > 64) {
+            return false;
+        }
+        for (int i = 0; i < candidate.length(); i++) {
+            char c = candidate.charAt(i);
+            boolean alnum = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+            boolean hyphen = c == '-' && i > 0 && i < candidate.length() - 1;
+            if (!alnum && !hyphen) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean hasTenantMembership(JWTClaimsSet claims, String tenantId) {
+        Object memberships = claims.getClaim("tenant_memberships");
+        if (memberships instanceof List<?> list) {
+            return list.stream()
+                    .map(v -> String.valueOf(v).trim().toLowerCase(Locale.ROOT))
+                    .anyMatch(tenantId::equals);
+        }
+        return false;
     }
 
     private boolean verifySignature(SignedJWT signedJwt) throws JOSEException {
