@@ -1,5 +1,7 @@
 package com.evpnc.consent.decision.api;
 
+import com.evpnc.consent.decision.audit.ExpiryAuditEntry;
+import com.evpnc.consent.decision.audit.ImmutableExpiryAuditLedger;
 import com.evpnc.consent.decision.auth.LocalOidcIssuerService;
 import com.evpnc.consent.decision.model.DecisionOutcome;
 import com.evpnc.consent.decision.model.DecisionResponse;
@@ -7,12 +9,14 @@ import com.evpnc.consent.decision.model.GrantProjection;
 import com.evpnc.consent.decision.model.GrantStatus;
 import com.evpnc.consent.decision.persistence.PostgresRedisConsentStore;
 import com.evpnc.consent.decision.service.ConsentDecisionService;
+import com.evpnc.consent.decision.service.PncConsentExpiryEnforcementService;
 import com.evpnc.consent.decision.shared.CommandIdempotencyCache;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.net.URI;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -45,6 +49,7 @@ public class GrantAndSessionController {
     private final LocalOidcIssuerService receiptSigner;
     private final Clock clock;
     private final CommandIdempotencyCache idempotencyCache;
+    private final PncConsentExpiryEnforcementService expiryEnforcementService;
 
     public GrantAndSessionController(
             PostgresRedisConsentStore consentStore,
@@ -52,7 +57,29 @@ public class GrantAndSessionController {
             LocalOidcIssuerService receiptSigner,
             Clock clock) {
         this(consentStore, decisionService, receiptSigner, clock,
-                new CommandIdempotencyCache(true, 10000, 3600L, clock, new SimpleMeterRegistry()));
+                new CommandIdempotencyCache(true, 10000, 3600L, clock, new SimpleMeterRegistry()),
+                new PncConsentExpiryEnforcementService(consentStore, new ImmutableExpiryAuditLedger(), clock));
+    }
+
+    public GrantAndSessionController(
+            PostgresRedisConsentStore consentStore,
+            ConsentDecisionService decisionService,
+            LocalOidcIssuerService receiptSigner,
+            Clock clock,
+            PncConsentExpiryEnforcementService expiryEnforcementService) {
+        this(consentStore, decisionService, receiptSigner, clock,
+                new CommandIdempotencyCache(true, 10000, 3600L, clock, new SimpleMeterRegistry()),
+                expiryEnforcementService);
+    }
+
+    public GrantAndSessionController(
+            PostgresRedisConsentStore consentStore,
+            ConsentDecisionService decisionService,
+            LocalOidcIssuerService receiptSigner,
+            Clock clock,
+            CommandIdempotencyCache idempotencyCache) {
+        this(consentStore, decisionService, receiptSigner, clock, idempotencyCache,
+                new PncConsentExpiryEnforcementService(consentStore, new ImmutableExpiryAuditLedger(), clock));
     }
 
     @Autowired
@@ -61,12 +88,15 @@ public class GrantAndSessionController {
             ConsentDecisionService decisionService,
             LocalOidcIssuerService receiptSigner,
             Clock clock,
-            CommandIdempotencyCache idempotencyCache) {
+            CommandIdempotencyCache idempotencyCache,
+            PncConsentExpiryEnforcementService expiryEnforcementService) {
         this.consentStore = Objects.requireNonNull(consentStore, "consentStore must not be null");
         this.decisionService = Objects.requireNonNull(decisionService, "decisionService must not be null");
         this.receiptSigner = Objects.requireNonNull(receiptSigner, "receiptSigner must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
         this.idempotencyCache = Objects.requireNonNull(idempotencyCache, "idempotencyCache must not be null");
+        this.expiryEnforcementService = Objects.requireNonNull(
+                expiryEnforcementService, "expiryEnforcementService must not be null");
     }
 
     @PostMapping("/grants")
@@ -144,6 +174,45 @@ public class GrantAndSessionController {
         body.put("status", record.projection().status().name());
         body.put("signatureValid", receiptSigner.verifyEs256Receipt(record.receiptJws()));
         body.put("receiptJws", record.receiptJws());
+        return ResponseEntity.ok(body);
+    }
+
+    @PostMapping("/grants/{grantId}/expiry-check")
+    public ResponseEntity<Map<String, Object>> checkGrantExpiry(
+            @RequestHeader(DecisionController.HEADER_TENANT_ID) String tenantId,
+            @PathVariable UUID grantId,
+            @RequestBody(required = false) ExpiryCheckRequest request) {
+        String normalizedTenant = normalizeTenant(tenantId);
+        Instant evaluatedAt = request == null ? null : request.evaluatedAt();
+        PncConsentExpiryEnforcementService.ExpiryEvaluationResult result =
+                expiryEnforcementService.evaluateExpiry(
+                        new PncConsentExpiryEnforcementService.ExpiryCheckCommand(
+                                normalizedTenant, grantId, evaluatedAt));
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("grantId", result.grantId());
+        body.put("tenantId", result.tenantId());
+        body.put("decisionOutcome", result.outcome().name());
+        body.put("reasonCode", result.reasonCode().name());
+        body.put("expired", result.expired());
+        body.put("evaluatedAt", result.evaluatedAt().toString());
+        body.put("expiresAt", result.expiresAt() == null ? null : result.expiresAt().toString());
+        body.put("auditId", result.auditEntry().auditId());
+        body.put("auditSequence", result.auditEntry().sequence());
+        body.put("auditEntryHash", result.auditEntry().entryHash());
+        return ResponseEntity.ok(body);
+    }
+
+    @GetMapping("/grants/{grantId}/expiry-audit")
+    public ResponseEntity<Map<String, Object>> getExpiryAudit(
+            @RequestHeader(DecisionController.HEADER_TENANT_ID) String tenantId,
+            @PathVariable UUID grantId) {
+        String normalizedTenant = normalizeTenant(tenantId);
+        List<ExpiryAuditEntry> entries = expiryEnforcementService.getAuditTrail(normalizedTenant, grantId);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("grantId", grantId);
+        body.put("tenantId", normalizedTenant);
+        body.put("integrityVerified", expiryEnforcementService.verifyLedgerIntegrity(normalizedTenant));
+        body.put("entries", entries);
         return ResponseEntity.ok(body);
     }
 
@@ -239,6 +308,12 @@ public class GrantAndSessionController {
             UUID safeguardId,
             String emaid,
             long spendCapMinor) {
+    }
+
+    /**
+     * Request payload for {@code POST /v1/grants/{grantId}/expiry-check}.
+     */
+    public record ExpiryCheckRequest(Instant evaluatedAt) {
     }
 
     /**
