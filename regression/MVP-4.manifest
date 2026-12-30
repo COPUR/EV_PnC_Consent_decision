@@ -18,6 +18,7 @@ EV-J3-GHERKIN | e2e/05_ev_j3_outbox.feature (@mvp @mvp3 @EV-J3-OUTBOX @evpnc @UC
 [mvp4]
 EV-J4-CAPTURE | e2e/ev-j4-capture-journey.mjs (4/4 scenarios, e2e/mvp4.eval.sha256 locked) | PASS
 EV-J4-GHERKIN | e2e/06_ev_j4_capture.feature (@mvp @mvp4 @EV-J4-CAPTURE @evpnc @UC-EV-04 @UC-EV-05 @UC-EV-08 @UC-EV-09) | PASS
+CON-88 | e2e/pnc_consent_revocation_audit_followup_1.feature (@CON-88 @UC-EV-04 @CON-FS-04 @CON-F12 @ba-mvp) | PASS
 
 [decision-cumulative-suites]
 SmokeTest | PASS
@@ -41,6 +42,13 @@ KafkaOutboxPublisherTest | PASS
 OutboxRelayServiceTest | PASS
 DecisionOutboxControllerTest | PASS
 AsyncDecisionAuditSinkTest | PASS
+EvJourneyManifestAndIdempotencyIntegrationTest | PASS
+RedisL2DecisionCacheTest | PASS
+ConsentEventsKafkaConsumerTest | PASS
+PdpScaleSloIntegrationTest | PASS
+WalkingSkeletonAcceptanceTest | PASS
+PncConsentRevocationIdempotencyAcceptanceTest | PASS
+PncConsentRevocationIdempotencyServiceTest | PASS
 
 [registry-cumulative-suites]
 SmokeTest | PASS

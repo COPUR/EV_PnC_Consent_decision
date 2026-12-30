@@ -81,6 +81,54 @@ paths:
           description: Verified receipt envelope
         '404':
           description: Grant not found
+  /v1/grants/{grantId}/revoke:
+    post:
+      operationId: revokeDecisionGrant
+      summary: Atomically revoke a PnC consent grant with idempotent replay and immutable audit entry
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+        - name: grantId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, maxLength: 512 }
+      responses:
+        '200':
+          description: Grant revoked or idempotently replayed with hash-chained audit proof
+        '400':
+          description: Invalid revocation request (`INVALID_REVOCATION_REQUEST`)
+        '403':
+          description: Cross-tenant revocation rejected (`TENANT_MISMATCH`)
+        '404':
+          description: Grant not found (`GRANT_NOT_FOUND`)
+        '409':
+          description: Already revoked/expired (`GRANT_ALREADY_REVOKED`, `GRANT_ALREADY_EXPIRED`) or conflicting replay (`IDEMPOTENCY_KEY_CONFLICT`)
+  /v1/grants/{grantId}/revocation-audit:
+    get:
+      operationId: getGrantRevocationAudit
+      summary: Retrieve immutable hash-chained revocation audit entries for a grant
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - name: grantId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Verified revocation audit trail
+        '403':
+          description: Cross-tenant audit read rejected (`TENANT_MISMATCH`)
+        '404':
+          description: Grant not found (`GRANT_NOT_FOUND`)
   /v1/sessions/authorize:
     post:
       operationId: authorizeConsentedSession

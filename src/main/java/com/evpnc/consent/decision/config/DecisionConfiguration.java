@@ -1,6 +1,7 @@
 package com.evpnc.consent.decision.config;
 
 import com.evpnc.consent.decision.audit.AsyncDecisionAuditSink;
+import com.evpnc.consent.decision.audit.ImmutableRevocationAuditLedger;
 import com.evpnc.consent.decision.cache.BoundedDecisionCache;
 import com.evpnc.consent.decision.cache.RedisL2DecisionCache;
 import com.evpnc.consent.decision.kafka.ConsentEventsKafkaConsumer;
@@ -14,6 +15,7 @@ import com.evpnc.consent.decision.outbox.PostgresOutboxRepository;
 import com.evpnc.consent.decision.persistence.PostgresRedisConsentStore;
 import com.evpnc.consent.decision.projection.ConsentReadModelStore;
 import com.evpnc.consent.decision.service.ConsentDecisionService;
+import com.evpnc.consent.decision.service.PncConsentRevocationService;
 import com.evpnc.consent.decision.shared.CommandIdempotencyCache;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -97,6 +99,30 @@ public class DecisionConfiguration {
         return new OutboxRelayService(repo, publisher, clock,
                 p.isEmpty() ? List.of(OutboxRepository.PRODUCER_DECISION) : p,
                 relayEnabled, pollMs, batchSize, leaseSec, retryMs, maxRetryMs, null);
+    }
+
+    @Bean
+    public ImmutableRevocationAuditLedger immutableRevocationAuditLedger() {
+        return new ImmutableRevocationAuditLedger();
+    }
+
+    @Bean
+    public PncConsentRevocationService pncConsentRevocationService(
+            PostgresRedisConsentStore consentStore,
+            ImmutableRevocationAuditLedger auditLedger,
+            Clock decisionClock,
+            @Value("${evpnc.decision.revocation.idempotency.max-entries:10000}") int maxEntries,
+            @Value("${evpnc.decision.revocation.idempotency.ttl-seconds:3600}") long ttlSeconds,
+            ObjectProvider<MeterRegistry> meterRegistryProvider,
+            ObjectProvider<ObjectMapper> mapperProvider) {
+        return new PncConsentRevocationService(
+                consentStore,
+                auditLedger,
+                decisionClock,
+                maxEntries,
+                ttlSeconds,
+                meterRegistryProvider.getIfAvailable(SimpleMeterRegistry::new),
+                mapperProvider.getIfAvailable(ObjectMapper::new));
     }
 
     @Bean

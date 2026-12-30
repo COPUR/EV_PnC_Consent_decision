@@ -1,5 +1,6 @@
 package com.evpnc.consent.decision.api;
 
+import com.evpnc.consent.decision.audit.ImmutableRevocationAuditLedger;
 import com.evpnc.consent.decision.auth.LocalOidcIssuerService;
 import com.evpnc.consent.decision.model.DecisionOutcome;
 import com.evpnc.consent.decision.model.DecisionResponse;
@@ -7,6 +8,7 @@ import com.evpnc.consent.decision.model.GrantProjection;
 import com.evpnc.consent.decision.model.GrantStatus;
 import com.evpnc.consent.decision.persistence.PostgresRedisConsentStore;
 import com.evpnc.consent.decision.service.ConsentDecisionService;
+import com.evpnc.consent.decision.service.PncConsentRevocationService;
 import com.evpnc.consent.decision.shared.CommandIdempotencyCache;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.net.URI;
@@ -45,6 +47,7 @@ public class GrantAndSessionController {
     private final LocalOidcIssuerService receiptSigner;
     private final Clock clock;
     private final CommandIdempotencyCache idempotencyCache;
+    private final PncConsentRevocationService revocationService;
 
     public GrantAndSessionController(
             PostgresRedisConsentStore consentStore,
@@ -55,18 +58,31 @@ public class GrantAndSessionController {
                 new CommandIdempotencyCache(true, 10000, 3600L, clock, new SimpleMeterRegistry()));
     }
 
-    @Autowired
     public GrantAndSessionController(
             PostgresRedisConsentStore consentStore,
             ConsentDecisionService decisionService,
             LocalOidcIssuerService receiptSigner,
             Clock clock,
             CommandIdempotencyCache idempotencyCache) {
+        this(consentStore, decisionService, receiptSigner, clock, idempotencyCache,
+                new PncConsentRevocationService(consentStore, new ImmutableRevocationAuditLedger(), clock));
+    }
+
+    @Autowired
+    public GrantAndSessionController(
+            PostgresRedisConsentStore consentStore,
+            ConsentDecisionService decisionService,
+            LocalOidcIssuerService receiptSigner,
+            Clock clock,
+            CommandIdempotencyCache idempotencyCache,
+            PncConsentRevocationService revocationService) {
         this.consentStore = Objects.requireNonNull(consentStore, "consentStore must not be null");
         this.decisionService = Objects.requireNonNull(decisionService, "decisionService must not be null");
         this.receiptSigner = Objects.requireNonNull(receiptSigner, "receiptSigner must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
         this.idempotencyCache = Objects.requireNonNull(idempotencyCache, "idempotencyCache must not be null");
+        this.revocationService = Objects.requireNonNull(
+                revocationService, "revocationService must not be null");
     }
 
     @PostMapping("/grants")
@@ -144,6 +160,47 @@ public class GrantAndSessionController {
         body.put("status", record.projection().status().name());
         body.put("signatureValid", receiptSigner.verifyEs256Receipt(record.receiptJws()));
         body.put("receiptJws", record.receiptJws());
+        return ResponseEntity.ok(body);
+    }
+
+    @PostMapping("/grants/{grantId}/revoke")
+    public ResponseEntity<Map<String, Object>> revokeGrant(
+            @RequestHeader(DecisionController.HEADER_TENANT_ID) String tenantId,
+            @RequestHeader(value = HEADER_IDEMPOTENCY_KEY, required = false) String idempotencyKey,
+            @PathVariable UUID grantId,
+            @RequestBody(required = false) RevokeGrantRequest request) {
+        String reason = request == null ? null : request.reason();
+        PncConsentRevocationService.RevocationResult result = revocationService.revoke(
+                new PncConsentRevocationService.RevokeCommand(grantId, tenantId, idempotencyKey, reason));
+        PncConsentRevocationService.AuditTrailView auditTrail =
+                revocationService.getAuditTrail(result.tenantId(), grantId);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("grantId", result.grantId());
+        body.put("tenantId", result.tenantId());
+        body.put("status", result.status());
+        body.put("version", result.version());
+        body.put("revokedAt", result.revokedAt());
+        body.put("idempotentReplay", result.idempotentReplay());
+        body.put("auditEntryId", result.auditEntry().entryId());
+        body.put("sequence", result.auditEntry().sequence());
+        body.put("previousHash", result.auditEntry().previousHash());
+        body.put("entryHash", result.auditEntry().entryHash());
+        body.put("chainValid", auditTrail.chainValid());
+        return ResponseEntity.ok(body);
+    }
+
+    @GetMapping("/grants/{grantId}/revocation-audit")
+    public ResponseEntity<Map<String, Object>> getRevocationAudit(
+            @RequestHeader(DecisionController.HEADER_TENANT_ID) String tenantId,
+            @PathVariable UUID grantId) {
+        PncConsentRevocationService.AuditTrailView auditTrail =
+                revocationService.getAuditTrail(tenantId, grantId);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("grantId", auditTrail.grantId());
+        body.put("tenantId", auditTrail.tenantId());
+        body.put("chainValid", auditTrail.chainValid());
+        body.put("entryCount", auditTrail.entries().size());
+        body.put("entries", auditTrail.entries());
         return ResponseEntity.ok(body);
     }
 
@@ -239,6 +296,12 @@ public class GrantAndSessionController {
             UUID safeguardId,
             String emaid,
             long spendCapMinor) {
+    }
+
+    /**
+     * Request payload for {@code POST /v1/grants/{grantId}/revoke}.
+     */
+    public record RevokeGrantRequest(String reason) {
     }
 
     /**
