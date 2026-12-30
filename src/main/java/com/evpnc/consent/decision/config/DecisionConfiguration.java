@@ -12,6 +12,8 @@ import com.evpnc.consent.decision.outbox.OutboxRelayService;
 import com.evpnc.consent.decision.outbox.OutboxRepository;
 import com.evpnc.consent.decision.outbox.PostgresOutboxRepository;
 import com.evpnc.consent.decision.persistence.PostgresRedisConsentStore;
+import com.evpnc.consent.decision.pilot.PilotComprehensionConfig;
+import com.evpnc.consent.decision.pilot.PilotComprehensionService;
 import com.evpnc.consent.decision.projection.ConsentReadModelStore;
 import com.evpnc.consent.decision.service.ConsentDecisionService;
 import com.evpnc.consent.decision.shared.CommandIdempotencyCache;
@@ -200,5 +202,24 @@ public class DecisionConfiguration {
                 decisionClock);
         cache.attachL2(l2);
         return l2;
+    }
+
+    @Bean
+    public PilotComprehensionConfig pilotComprehensionConfig(
+            @Value("${evpnc.pilot.comprehension.min-drivers:20}") int minDrivers,
+            @Value("${evpnc.pilot.comprehension.min-accuracy-percent:80.0}") double minAccuracyPercent,
+            @Value("${evpnc.pilot.comprehension.max-stored-runs:1000}") int maxStoredRuns) {
+        return new PilotComprehensionConfig(minDrivers, minAccuracyPercent, maxStoredRuns);
+    }
+
+    @Bean
+    public PilotComprehensionService pilotComprehensionService(
+            PilotComprehensionConfig config,
+            Clock decisionClock,
+            ObjectProvider<MeterRegistry> meterRegistryProvider) {
+        return new PilotComprehensionService(
+                config,
+                decisionClock,
+                meterRegistryProvider.getIfAvailable(SimpleMeterRegistry::new));
     }
 }
