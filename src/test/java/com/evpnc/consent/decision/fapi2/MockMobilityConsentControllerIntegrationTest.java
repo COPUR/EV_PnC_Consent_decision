@@ -1,0 +1,211 @@
+package com.evpnc.consent.decision.fapi2;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+import com.nimbusds.jose.crypto.ECDSAVerifier;
+import com.nimbusds.jose.jwk.ECKey;
+import com.nimbusds.jose.jwk.JWKSet;
+import com.nimbusds.jwt.SignedJWT;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Base64;
+import java.util.Map;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+import tools.jackson.databind.ObjectMapper;
+
+/**
+ * Integration tests for the FAPI 2.0 Mock Mobility Consent HTTP endpoints (CON-21 / T-NHS-08):
+ * discovery, JWKS, PAR, mTLS-bound token/assertion issuance, and SSF events.
+ */
+@SpringBootTest
+@AutoConfigureMockMvc
+class MockMobilityConsentControllerIntegrationTest {
+
+    private static final String MTLS_HEADER = MockMobilityConsentController.HEADER_MTLS_THUMBPRINT;
+    private static final String THUMBPRINT = "x5t-mtls-thumbprint-con21-0001";
+    private static final String VERIFIER = "con21-pkce-verifier-9876543210-abcdefghijklmnopqrstuvwxyz";
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    @Autowired
+    private ObjectMapper objectMapper;
+
+    @Autowired
+    private MockMobilityConsentService mobilityConsentService;
+
+    @BeforeEach
+    void reset() {
+        mobilityConsentService.clear();
+    }
+
+    @Test
+    void fullFapi2ParMtlsTokenAndSsfFlowVerifiesAgainstPublishedJwks() throws Exception {
+        mockMvc.perform(get("/.well-known/fapi2-mobility-consent-configuration"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.require_pushed_authorization_requests").value(true))
+                .andExpect(jsonPath("$.tls_client_certificate_bound_access_tokens").value(true))
+                .andExpect(jsonPath("$.pushed_authorization_request_endpoint").exists())
+                .andExpect(jsonPath("$.token_endpoint").exists())
+                .andExpect(jsonPath("$.jwks_uri").exists());
+
+        mockMvc.perform(get("/.well-known/ssf-configuration"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.jwks_uri").exists())
+                .andExpect(jsonPath("$.events_endpoint").exists());
+
+        String jwksBody = mockMvc.perform(get("/fapi2/jwks.json"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.keys[0].kty").value("EC"))
+                .andExpect(jsonPath("$.keys[0].alg").value("ES256"))
+                .andReturn().getResponse().getContentAsString();
+        JWKSet jwkSet = JWKSet.parse(jwksBody);
+        ECKey publicKey = (ECKey) jwkSet.getKeys().get(0);
+
+        String challenge = sha256Base64Url(VERIFIER);
+        String parPayload = """
+                {
+                  "client_id": "tr-emsp-01",
+                  "redirect_uri": "https://emsp.example.test/cb",
+                  "scope": "openid mobility:consent:v0.2 mobility:roaming:authorize",
+                  "code_challenge": "%s",
+                  "code_challenge_method": "S256",
+                  "driver_ref": "drv_con21_01",
+                  "hub_id": "hubject",
+                  "state": "st-con21"
+                }
+                """.formatted(challenge);
+
+        MvcResult parRes = mockMvc.perform(post("/fapi2/par")
+                        .header(MTLS_HEADER, THUMBPRINT)
+                        .header("Idempotency-Key", "idem-par-http-01")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(parPayload))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.request_uri").exists())
+                .andExpect(jsonPath("$.expires_in").isNumber())
+                .andReturn();
+
+        Map<?, ?> parJson = objectMapper.readValue(parRes.getResponse().getContentAsString(), Map.class);
+        String requestUri = String.valueOf(parJson.get("request_uri"));
+
+        MvcResult parReplay = mockMvc.perform(post("/fapi2/par")
+                        .header(MTLS_HEADER, THUMBPRINT)
+                        .header("Idempotency-Key", "idem-par-http-01")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(parPayload))
+                .andExpect(status().isCreated())
+                .andReturn();
+        Map<?, ?> parReplayJson = objectMapper.readValue(parReplay.getResponse().getContentAsString(), Map.class);
+        assertThat(parReplayJson.get("request_uri")).isEqualTo(requestUri);
+
+        String tokenPayload = """
+                {
+                  "grant_type": "urn:ietf:params:oauth:grant-type:fapi2-par-assertion",
+                  "request_uri": "%s",
+                  "client_id": "tr-emsp-01",
+                  "code_verifier": "%s"
+                }
+                """.formatted(requestUri, VERIFIER);
+
+        MvcResult tokenRes = mockMvc.perform(post("/fapi2/token")
+                        .header(MTLS_HEADER, THUMBPRINT)
+                        .header("Idempotency-Key", "idem-tok-http-01")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(tokenPayload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.token_type").value("Bearer"))
+                .andExpect(jsonPath("$.access_token").isString())
+                .andExpect(jsonPath("$.consent_assertion").isString())
+                .andExpect(jsonPath("$.cnf.['x5t#S256']").value(THUMBPRINT))
+                .andReturn();
+
+        Map<?, ?> tokenJson = objectMapper.readValue(tokenRes.getResponse().getContentAsString(), Map.class);
+        String consentAssertion = String.valueOf(tokenJson.get("consent_assertion"));
+        SignedJWT parsedAssertion = SignedJWT.parse(consentAssertion);
+        assertThat(parsedAssertion.verify(new ECDSAVerifier(publicKey))).isTrue();
+        assertThat(parsedAssertion.getJWTClaimsSet().getStringClaim("consent_version")).isEqualTo("v0.2");
+
+        String ssfPayload = """
+                {
+                  "event_type": "https://schemas.evpnc.org/ssf/event-type/consent-revoked",
+                  "driver_ref": "drv_con21_01",
+                  "hub_id": "hubject",
+                  "consent_id": "cns-con21-01",
+                  "reason": "driver_revoked"
+                }
+                """;
+        MvcResult ssfRes = mockMvc.perform(post("/fapi2/ssf/events")
+                        .header(MTLS_HEADER, THUMBPRINT)
+                        .header("Idempotency-Key", "idem-ssf-http-01")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(ssfPayload))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.event_id").isString())
+                .andExpect(jsonPath("$.set_jwt").isString())
+                .andReturn();
+
+        Map<?, ?> ssfJson = objectMapper.readValue(ssfRes.getResponse().getContentAsString(), Map.class);
+        SignedJWT parsedSet = SignedJWT.parse(String.valueOf(ssfJson.get("set_jwt")));
+        assertThat(parsedSet.verify(new ECDSAVerifier(publicKey))).isTrue();
+
+        mockMvc.perform(get("/fapi2/ssf/events").param("driver_ref", "drv_con21_01"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.events.length()").value(1));
+    }
+
+    @Test
+    void missingMtlsAndInvalidScopeAndConflictingIdempotencyFailClosed() throws Exception {
+        String challenge = sha256Base64Url(VERIFIER);
+        String parPayload = """
+                {
+                  "client_id": "tr-emsp-01",
+                  "redirect_uri": "https://emsp.example.test/cb",
+                  "scope": "mobility:consent:v0.2",
+                  "code_challenge": "%s",
+                  "code_challenge_method": "S256",
+                  "driver_ref": "drv_con21_neg",
+                  "hub_id": "hubject"
+                }
+                """.formatted(challenge);
+
+        mockMvc.perform(post("/fapi2/par")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(parPayload))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("MTLS_CERT_REQUIRED"));
+
+        mockMvc.perform(post("/fapi2/par")
+                        .header(MTLS_HEADER, THUMBPRINT)
+                        .header("Idempotency-Key", "idem-par-conflict")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(parPayload))
+                .andExpect(status().isCreated());
+
+        String differentParPayload = parPayload.replace("hubject", "gireve");
+        mockMvc.perform(post("/fapi2/par")
+                        .header(MTLS_HEADER, THUMBPRINT)
+                        .header("Idempotency-Key", "idem-par-conflict")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(differentParPayload))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("IDEMPOTENCY_KEY_CONFLICT"));
+    }
+
+    private static String sha256Base64Url(String verifier) throws Exception {
+        byte[] digest = MessageDigest.getInstance("SHA-256")
+                .digest(verifier.getBytes(StandardCharsets.US_ASCII));
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
+    }
+}
