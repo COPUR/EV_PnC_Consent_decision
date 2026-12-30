@@ -16,6 +16,7 @@ metadata:
     - CON-39
     - CON-49
     - CON-78
+    - CON-87
   externalRegistration:
     targetRepo: COPUR/Api-Souq-Plus
     mode: in-repo-manifest

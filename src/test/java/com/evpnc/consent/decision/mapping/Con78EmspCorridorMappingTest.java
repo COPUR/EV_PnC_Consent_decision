@@ -186,6 +186,39 @@ class Con78EmspCorridorMappingTest {
                 .doesNotContain("| SKIP");
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void actionlintRunnerConfigJava25DockerfileAndFullManifestAreValid() throws IOException {
+        String actionlint = readUtf8(".github/actionlint.yaml");
+        assertThat(actionlint)
+                .contains("self-hosted-runner:")
+                .contains("labels:")
+                .contains("- copur-free");
+
+        String dockerfile = readUtf8("Dockerfile");
+        assertThat(dockerfile)
+                .contains("FROM eclipse-temurin:25-jdk-alpine AS builder")
+                .contains("FROM gcr.io/distroless/java25-debian12:nonroot")
+                .contains("USER nonroot:nonroot")
+                .doesNotContain("eclipse-temurin:26");
+
+        String todo = readUtf8("TODO.md");
+        assertThat(todo).contains("Java 25 LTS").doesNotContain("Java 26");
+
+        Map<String, Object> apiManifest = new Yaml().load(readUtf8("api-manifest.yaml"));
+        Map<String, Object> metadata = (Map<String, Object>) apiManifest.get("metadata");
+        assertThat((List<String>) metadata.get("cards")).contains("CON-78", "CON-87");
+
+        String regressionManifest = readUtf8("regression/MVP-4.manifest");
+        assertThat(regressionManifest)
+                .contains("WalkingSkeletonAcceptanceTest | PASS")
+                .contains("EvJourneyManifestAndIdempotencyIntegrationTest | PASS")
+                .contains("RedisL2DecisionCacheTest | PASS")
+                .contains("ConsentEventsKafkaConsumerTest | PASS")
+                .contains("PdpScaleSloIntegrationTest | PASS")
+                .contains("Con78EmspCorridorMappingTest | PASS");
+    }
+
     private static String readUtf8(String relativePath) throws IOException {
         Path path = Path.of(relativePath);
         assertThat(Files.exists(path)).as("Expected file %s to exist", relativePath).isTrue();
