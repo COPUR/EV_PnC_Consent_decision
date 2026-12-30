@@ -16,7 +16,7 @@ Give a verdict as a PR review or PR comment containing exactly one line:
 
 The workflow `.github/workflows/architect-approval.yml` calls the shared, tested tool in
 `COPUR/fintechbankx-platform-delivery-iac-cicd-templates` (`tools/architect-approval`, docs in
-`docs/delivery/architect-approval-on-head.md`). It publishes the commit status `architect-approval-on-head`, which the
+`docs/delivery/architect-approval-on-head.md`) on the free self-hosted `copur-free` runner. It publishes the commit status `architect-approval-on-head`, which the
 branch ruleset requires. On a push to the default branch it also publishes `merged-via-gate`, flagging merges that did
 not go through the chief-orchestrator merge gate.
 

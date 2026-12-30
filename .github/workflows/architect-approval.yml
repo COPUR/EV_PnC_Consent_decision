@@ -31,4 +31,4 @@ jobs:
     uses: COPUR/fintechbankx-platform-delivery-iac-cicd-templates/.github/workflows/architect-approval-on-head.yml@abb09d99481307aba2efb71a192bd7e10cb10955
     with:
       templates-ref: abb09d99481307aba2efb71a192bd7e10cb10955
-      runner: ""
+      runner: "copur-free"
