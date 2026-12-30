@@ -8,6 +8,7 @@ import io.cucumber.java.en.Given;
 import io.cucumber.java.en.Then;
 import io.cucumber.java.en.When;
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -404,7 +405,10 @@ public class ConGherkinStepDefinitions {
         }
         capturesByCdr.put(cdrId, 1);
         invoicesByCdr.put(cdrId, 1);
-        spendByDriver.merge(lastDriver, amount, BigDecimal::add);
+        spendByDriver.merge(
+                lastDriver,
+                amount.setScale(2, RoundingMode.HALF_UP),
+                BigDecimal::add);
         publishedEvents.add(Map.of(
                 "topic", "ev.payment.payment-state-changed.v1",
                 "cdr", cdrId,
