@@ -23,7 +23,20 @@ jobs:
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
-          java-version: "26"
+          java-version: "25"
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
       - name: Lint and test
         run: ./gradlew clean check --no-daemon
+      - name: Print JaCoCo coverage summary
+        run: |
+          XML="build/reports/jacoco/test/jacocoTestReport.xml"
+          test -f "$XML"
+          LINE_TAG=$(grep -o '<counter type="LINE" missed="[0-9]*" covered="[0-9]*"/>' "$XML" | tail -n 1)
+          MISSED=$(printf '%s' "$LINE_TAG" | sed 's/.*missed="\([0-9]*\)".*/\1/')
+          COVERED=$(printf '%s' "$LINE_TAG" | sed 's/.*covered="\([0-9]*\)".*/\1/')
+          PCT=$(awk -v c="$COVERED" -v m="$MISSED" 'BEGIN { printf "%.2f", (c / (c + m)) * 100 }')
+          echo "EV_PnC_Consent_decision LINE coverage: ${PCT}% (${COVERED}/$((COVERED + MISSED)))"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            printf '### JaCoCo LINE Coverage\n- `EV_PnC_Consent_decision`: **%s%%** (%s/%s)\n' "$PCT" "$COVERED" "$((COVERED + MISSED))" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          awk -v p="$PCT" 'BEGIN { exit (p + 0 >= 85.0) ? 0 : 1 }'
