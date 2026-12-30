@@ -370,7 +370,7 @@ class PncConsentRevocationIdempotencyServiceTest {
         Map<String, Object> apiManifest = new Yaml().load(
                 Files.readString(Path.of("api-manifest.yaml"), StandardCharsets.UTF_8));
         Map<String, Object> metadata = (Map<String, Object>) apiManifest.get("metadata");
-        assertThat((List<String>) metadata.get("cards")).contains("CON-88");
+        assertThat((List<String>) metadata.get("cards")).contains("CON-88", "CON-89");
 
         Map<String, Object> openApi = new Yaml().load(
                 Files.readString(Path.of("openapi/consent-decision-v1.yaml"), StandardCharsets.UTF_8));
