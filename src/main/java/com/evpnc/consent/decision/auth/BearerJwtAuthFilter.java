@@ -258,6 +258,12 @@ public class BearerJwtAuthFilter extends OncePerRequestFilter {
         if (uri.contains("/grants")) {
             return "consent:grants:write";
         }
+        if (uri.contains("/tenants") && "GET".equalsIgnoreCase(method)) {
+            return "consent:tenants:read";
+        }
+        if (uri.contains("/tenants")) {
+            return "consent:tenants:write";
+        }
         if (uri.contains("/sessions")) {
             return "consent:decisions:evaluate";
         }

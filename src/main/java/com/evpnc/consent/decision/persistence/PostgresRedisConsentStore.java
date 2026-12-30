@@ -334,6 +334,23 @@ public class PostgresRedisConsentStore {
         return Optional.ofNullable(grantRecords.get(grantId));
     }
 
+    public List<GrantRecord> findGrantsByTenant(String tenantId) {
+        if (tenantId == null || tenantId.isBlank()) {
+            return List.of();
+        }
+        String normalizedTenant = tenantId.trim().toLowerCase(Locale.ROOT);
+        return grantRecords.values().stream()
+                .filter(record -> normalizedTenant.equals(record.projection().tenantId()))
+                .sorted(java.util.Comparator.comparing(r -> r.projection().grantId()))
+                .toList();
+    }
+
+    public void clearInMemory() {
+        grantRecords.clear();
+        spendCapCache.clear();
+        spentCache.clear();
+    }
+
     public Optional<GrantRecord> findActiveGrant(
             String tenantId,
             String driverRef,

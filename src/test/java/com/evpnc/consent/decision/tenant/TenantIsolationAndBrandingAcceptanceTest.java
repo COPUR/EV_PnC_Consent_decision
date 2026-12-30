@@ -55,12 +55,17 @@ class TenantIsolationAndBrandingAcceptanceTest {
     @Autowired
     private AsyncDecisionAuditSink auditSink;
 
+    @Autowired
+    private TenantBrandingStore brandingStore;
+
     private String alphaToken;
     private String betaToken;
 
     @BeforeEach
     void resetState() {
         readModelStore.clear();
+        consentStore.clearInMemory();
+        brandingStore.clear();
         auditSink.clear();
         alphaToken = issueToken(TENANT_ALPHA);
         betaToken = issueToken(TENANT_BETA);
