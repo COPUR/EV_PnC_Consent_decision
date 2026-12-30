@@ -9,7 +9,7 @@
     body { max-width: 880px; margin: 2rem auto; padding: 0 1rem; }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 1.25rem; margin-bottom: 1rem; }
     label { display: block; margin-top: 0.65rem; font-size: 0.9rem; color: #cbd5e1; }
-    input { width: 100%; box-sizing: border-box; margin-top: 0.25rem; padding: 0.55rem; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; }
+    input, select { width: 100%; box-sizing: border-box; margin-top: 0.25rem; padding: 0.55rem; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; }
     button { margin-top: 1rem; padding: 0.6rem 1.1rem; border-radius: 6px; border: 0; background: #0284c7; color: #fff; font-weight: 600; cursor: pointer; }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
     .badges { display: flex; gap: 0.6rem; flex-wrap: wrap; margin-top: 0.75rem; }
@@ -97,6 +97,20 @@
     <pre id="evj3Output" data-testid="evj3-outbox-output"></pre>
   </section>
 
+  <section class="card" id="evj4Section" data-testid="evj4-section">
+    <h2>5. EV-J4 Payment Capture, Release &amp; e-Arsiv Invoicing</h2>
+    <label for="evj4DriverRef">Driver Reference (EV-J4)</label><input id="evj4DriverRef" data-testid="evj4-driver-ref" type="text" value="d-1" />
+    <label for="evj4Emaid">eMAID</label><input id="evj4Emaid" data-testid="evj4-emaid" type="text" value="TR*EMS*C0001*1" />
+    <label for="evj4CdrId">CDR ID</label><input id="evj4CdrId" data-testid="evj4-cdr-id" type="text" value="CDR-1" />
+    <label for="evj4Kwh">Energy (kWh)</label><input id="evj4Kwh" data-testid="evj4-kwh" type="text" value="32.5" />
+    <label for="evj4AmountTry">Amount (TRY)</label><input id="evj4AmountTry" data-testid="evj4-amount-try" type="text" value="390.00" />
+    <label for="evj4FaultMode">PSP Fault Mode</label><select id="evj4FaultMode" data-testid="evj4-fault-mode"><option value="NORMAL">NORMAL</option><option value="DECLINE">DECLINE</option><option value="TIMEOUT_ONCE">TIMEOUT_ONCE</option></select>
+    <div class="badges"><button id="evj4StageConsentBtn" data-testid="evj4-stage-consent-btn" type="button" disabled>Stage Consent</button><button id="evj4AuthorizeBtn" data-testid="evj4-authorize-btn" type="button" disabled>Authorize Payment</button><button id="evj4CaptureBtn" data-testid="evj4-capture-btn" type="button" disabled>Capture / Settle CDR</button><button id="evj4ReplayCdrBtn" data-testid="evj4-replay-cdr-btn" type="button" disabled>Replay CDR</button><button id="evj4FlushOutboxBtn" data-testid="evj4-flush-outbox-btn" type="button" disabled>Flush Outbox</button><button id="evj4RefreshBtn" data-testid="evj4-refresh-btn" type="button" disabled>Refresh</button></div>
+    <div class="badges"><span class="badge" id="evj4AuthBadge" data-testid="evj4-auth-badge">AUTH: —</span><span class="badge" id="evj4PaymentState" data-testid="evj4-payment-state">PAYMENT: —</span><span class="badge" id="evj4InvoiceState" data-testid="evj4-invoice-state">INVOICE: —</span><span class="badge">Spend: <span id="evj4DailySpend" data-testid="evj4-daily-spend">0.00 TRY</span></span><span class="badge">Unpublished: <span id="evj4OutboxUnpubCount" data-testid="evj4-outbox-unpublished-count">0</span></span></div>
+    <div class="table-scroll" style="overflow-x:auto;"><table style="width:100%; border-collapse:collapse; font-size:0.82rem;"><thead><tr><th align="left">CDR ID</th><th align="left">Payment ID</th><th align="left">Payment State</th><th align="left">Attempts</th><th align="left">Invoice ID</th><th align="left">Invoice State</th><th align="left">Amount</th></tr></thead><tbody id="evj4Rows" data-testid="evj4-rows"></tbody></table></div>
+    <pre id="evj4Output" data-testid="evj4-output"></pre>
+  </section>
+
   <script>
     let bearerToken = null;
     let activeTenant = "tr-evpnc-emsp-01";
@@ -138,6 +152,7 @@
         document.getElementById("evj2RevokeBtn").disabled = true;
         document.getElementById("evj2RetryBtn").disabled = true;
         setEvj3ButtonsDisabled(true);
+        setEvj4ButtonsDisabled(true);
         return;
       }
       const data = await res.json();
@@ -146,6 +161,7 @@
       document.getElementById("runP0Btn").disabled = false;
       document.getElementById("evj2GrantBtn").disabled = false;
       setEvj3ButtonsDisabled(false);
+      setEvj4ButtonsDisabled(false);
     });
 
     async function authedJson(url, method, payload, extraHeaders = {}) {
@@ -547,6 +563,201 @@
     evj3Click("evj3FlushRelayBtn", evj3Relay("flush", {})); evj3Click("evj3RestartRelayBtn", evj3Relay("restart", { flushImmediately: true }));
     evj3Click("evj3FlushOneBtn", async () => { await authedJson("/v1/operator/outbox/relay/flush", "POST", { maxEvents: 1 }); await refreshEvj3Outbox(); });
     evj3Click("evj3RefreshBtn", refreshEvj3Outbox);
+
+    const evj4Buttons = ["evj4StageConsentBtn", "evj4AuthorizeBtn", "evj4CaptureBtn",
+      "evj4ReplayCdrBtn", "evj4FlushOutboxBtn", "evj4RefreshBtn"];
+    const setEvj4ButtonsDisabled = (d) => { for (const id of evj4Buttons) { document.getElementById(id).disabled = d; } };
+    const evj4State = { activePaymentId: null, paymentByDriver: Object.create(null),
+      paymentByCdr: Object.create(null), paymentToCdr: Object.create(null), rowsByCdr: new Map() };
+    let evj4RenderSeq = 0, evj4PollTimer = null;
+    const formatMinorTry = (minor, currency = "TRY") => (Number(minor ?? 0) / 100).toFixed(2) + " " + (currency || "TRY");
+    async function authedJsonAllow404(url) {
+      try { return await authedJson(url, "GET"); }
+      catch (err) { if (String(err.message || "").includes("-> 404 ")) { return []; } throw err; }
+    }
+    function renderEvj4Rows() {
+      const tbody = document.getElementById("evj4Rows");
+      tbody.replaceChildren();
+      for (const [cdrId, entry] of evj4State.rowsByCdr.entries()) {
+        const p = entry.payment || {}, inv = entry.invoice || null;
+        const tr = document.createElement("tr");
+        tr.setAttribute("data-testid", "evj4-row-" + cdrId);
+        const amt = p.capturedMinor != null ? p.capturedMinor : (p.finalMinor ?? p.preAuthMinor ?? 0);
+        for (const [tid, text, brk] of [
+          ["evj4-row-cdr-id", cdrId, false], ["evj4-row-payment-id", p.paymentId || "", true],
+          ["evj4-row-payment-state", p.state || "", false], ["evj4-row-attempts", String(p.attemptCount ?? 0), false],
+          ["evj4-row-invoice-id", inv?.invoiceId || "—", true],
+          ["evj4-row-invoice-state", inv ? (inv.state || "ISSUED") : "NONE", false],
+          ["evj4-row-amount", formatMinorTry(amt, p.currency || "TRY"), false]
+        ]) {
+          const td = document.createElement("td");
+          td.setAttribute("data-testid", tid);
+          if (brk) { td.className = "break-all"; }
+          td.textContent = text;
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+    }
+    async function refreshEvj4State(driverRefOverride, preferredPaymentId, preferredCdrId) {
+      if (evj4PollTimer) { clearTimeout(evj4PollTimer); evj4PollTimer = null; }
+      const seq = ++evj4RenderSeq;
+      const driverRef = (driverRefOverride || document.getElementById("evj4DriverRef").value || "d-1").trim() || "d-1";
+      const cdrId = (preferredCdrId || document.getElementById("evj4CdrId").value || "").trim();
+      const dq = "?driverRef=" + encodeURIComponent(driverRef);
+      const [paymentsRaw, invoicesRaw, spend, payOutboxSt, invOutboxSt] = await Promise.all([
+        authedJson("/v1/operator/payments" + dq, "GET"),
+        authedJsonAllow404("/v1/operator/invoices" + dq),
+        authedJson("/v1/operator/payments/drivers/" + encodeURIComponent(driverRef) + "/spend", "GET"),
+        authedJson("/v1/operator/payments/outbox/status", "GET"),
+        authedJson("/v1/operator/invoices/outbox/status", "GET")
+      ]);
+      if (seq !== evj4RenderSeq) { return null; }
+      const payments = Array.isArray(paymentsRaw) ? paymentsRaw : [], invoices = Array.isArray(invoicesRaw) ? invoicesRaw : [];
+      for (const p of payments) {
+        if (p.paymentId) { evj4State.paymentByDriver[p.driverRef || driverRef] = p.paymentId; }
+        const rowCdr = p.cdrId || (p.paymentId ? evj4State.paymentToCdr[p.paymentId] : "");
+        const matchedInv = invoices.find((i) => i.paymentId === p.paymentId || (rowCdr && i.cdrId === rowCdr))
+          || (p.invoiceId ? { invoiceId: p.invoiceId, paymentId: p.paymentId, cdrId: rowCdr, state: "ISSUED" } : null);
+        if (rowCdr) {
+          if (p.paymentId) { evj4State.paymentByCdr[rowCdr] = p.paymentId; evj4State.paymentToCdr[p.paymentId] = rowCdr; }
+          evj4State.rowsByCdr.set(rowCdr, { cdrId: rowCdr, payment: p, invoice: matchedInv });
+        }
+      }
+      renderEvj4Rows();
+      const targetPayId = preferredPaymentId || (cdrId ? evj4State.paymentByCdr[cdrId] : null)
+        || evj4State.paymentByDriver[driverRef] || evj4State.activePaymentId;
+      const activePayment = payments.find((p) => p.paymentId === targetPayId)
+        || (cdrId ? payments.find((p) => p.cdrId === cdrId) : null) || payments[payments.length - 1] || null;
+      const activeInvoice = activePayment
+        ? (invoices.find((i) => i.paymentId === activePayment.paymentId || (cdrId && i.cdrId === cdrId))
+          || (activePayment.invoiceId ? { invoiceId: activePayment.invoiceId, state: "ISSUED" } : null)) : null;
+      document.getElementById("evj4AuthBadge").textContent = "AUTH: " + (activePayment?.decision || "—");
+      document.getElementById("evj4PaymentState").textContent = "PAYMENT: " + (activePayment?.state || "—");
+      document.getElementById("evj4InvoiceState").textContent = "INVOICE: " + (activeInvoice ? (activeInvoice.state || "ISSUED") : "NONE");
+      document.getElementById("evj4DailySpend").textContent = formatMinorTry(spend?.spentMinor ?? 0, spend?.currency || "TRY");
+      const unpublishedCount = Number(payOutboxSt?.unpublishedCount ?? 0) + Number(invOutboxSt?.unpublishedCount ?? 0);
+      document.getElementById("evj4OutboxUnpubCount").textContent = String(unpublishedCount);
+      if (unpublishedCount > 0) {
+        evj4PollTimer = setTimeout(() => {
+          if (seq === evj4RenderSeq && bearerToken) { refreshEvj4State(driverRef, targetPayId, cdrId).catch(() => {}); }
+        }, 500);
+      }
+      return { payment: activePayment, invoice: activeInvoice, spend, unpublishedCount };
+    }
+    const evj4Run = (fn) => async () => {
+      setEvj4ButtonsDisabled(true);
+      try { await fn(); }
+      catch (err) { document.getElementById("evj4Output").textContent = "ERROR: " + err.message; }
+      finally { if (bearerToken) { setEvj4ButtonsDisabled(false); } }
+    };
+    const evj4Click = (id, fn) => document.getElementById(id).addEventListener("click", evj4Run(fn));
+    const setEvj4Output = (obj) => { document.getElementById("evj4Output").textContent = JSON.stringify(obj, null, 2); };
+
+    evj4Click("evj4StageConsentBtn", async () => {
+      const driverRef = document.getElementById("evj4DriverRef").value.trim() || "d-1";
+      const emaid = document.getElementById("evj4Emaid").value.trim() || "TR*EMS*C0001*1";
+      const safeguardId = crypto.randomUUID(), now = new Date(), exp = new Date(now.getTime() + 3600_000);
+      await authedJson("/v1/projections/safeguards", "POST", {
+        safeguardId, tenantId: activeTenant, version: 1, hubId: "hubject", destinationCountry: "DE",
+        mechanism: "KVKK_STANDARD_CONTRACT", status: "ACTIVE", boardNotificationRef: "KVKK-SCC-2026-0042",
+        effectiveFrom: now.toISOString(), expiresAt: exp.toISOString(), updatedAt: now.toISOString()
+      });
+      const ih = "Idempotency-" + "Key";
+      let grant;
+      try {
+        grant = await authedJson("/v1/operator/grants", "POST", {
+          driverRef, hubId: "hubject", purposeCode: "CHARGING-AUTHORISATION",
+          dataCategories: ["EMAID_CONTRACT_REF", "EMAID"], collectionMethod: "IN_APP_EXPLICIT",
+          source: "MOBILE_APP", language: "en", noticeVersion: "v1", noticeContentHash: "sha256-evj1"
+        }, { [ih]: "evj4-grant-" + driverRef + "-" + Date.now() });
+      } catch (err) {
+        if (!String(err.message || "").includes("-> 503 ")) { throw err; }
+        grant = await authedJson("/v1/grants", "POST", {
+          driverRef, hubId: "hubject", purposeCode: "CHARGING-AUTHORISATION",
+          dataCategories: ["EMAID_CONTRACT_REF", "EMAID"], safeguardId, emaid, spendCapMinor: 150000
+        });
+      }
+      setEvj4Output({ lastAction: "stage-consent", driverRef, grantIds: grant?.grantId ? [grant.grantId] : [] });
+    });
+    evj4Click("evj4AuthorizeBtn", async () => {
+      const driverRef = document.getElementById("evj4DriverRef").value.trim() || "d-1";
+      const emaid = document.getElementById("evj4Emaid").value.trim() || "TR*EMS*C0001*1";
+      const cdrId = document.getElementById("evj4CdrId").value.trim() || "CDR-1";
+      const ih = "Idempotency-" + "Key";
+      const payment = await authedJson("/v1/operator/payments/authorize", "POST", {
+        driverRef, emaid, hubId: "hubject", purposeCode: "CHARGING-AUTHORISATION",
+        currency: "TRY", dailyCapMinor: 150000
+      }, { [ih]: "evj4-auth-" + driverRef + "-" + cdrId + "-" + Date.now() });
+      if (payment?.paymentId) {
+        evj4State.activePaymentId = payment.paymentId;
+        evj4State.paymentByDriver[driverRef] = payment.paymentId;
+        evj4State.paymentByCdr[cdrId] = payment.paymentId;
+        evj4State.paymentToCdr[payment.paymentId] = cdrId;
+      }
+      await refreshEvj4State(driverRef, payment?.paymentId, cdrId);
+      document.getElementById("evj4AuthBadge").textContent = "AUTH: " + (payment?.decision || "ACCEPTED");
+      document.getElementById("evj4PaymentState").textContent = "PAYMENT: " + (payment?.state || "AUTHORIZED");
+      setEvj4Output({ lastAction: "authorize", driverRef, cdrId, payment });
+    });
+    function parseScaledInt(raw, scale) {
+      const s = String(raw ?? "").trim() || "0";
+      const m = /^([0-9]+)(?:\.([0-9]+))?$/.exec(s);
+      if (!m) { return Math.round(Number(s) * Math.pow(10, scale)); }
+      const frac = m[2] || "";
+      const padded = frac.padEnd(scale + 1, "0");
+      let val = Number(m[1]) * Math.pow(10, scale) + Number(padded.slice(0, scale));
+      if (Number(padded.charAt(scale)) >= 5) { val += 1; }
+      return val;
+    }
+    async function submitEvj4Cdr(actionName) {
+      const driverRef = document.getElementById("evj4DriverRef").value.trim() || "d-1";
+      const cdrId = document.getElementById("evj4CdrId").value.trim() || "CDR-1";
+      const kwhRaw = document.getElementById("evj4Kwh").value.trim() || "0";
+      const amountRaw = document.getElementById("evj4AmountTry").value.trim() || "0";
+      const kwh = Number(kwhRaw);
+      const faultMode = document.getElementById("evj4FaultMode").value || "NORMAL";
+      let paymentId = actionName === "replay-cdr" ? evj4State.paymentByCdr[cdrId]
+        : (evj4State.paymentByDriver[driverRef] || evj4State.activePaymentId || evj4State.paymentByCdr[cdrId]);
+      if (!paymentId) {
+        const existing = await authedJson("/v1/operator/payments?cdrId=" + encodeURIComponent(cdrId), "GET");
+        if (Array.isArray(existing) && existing.length > 0) { paymentId = existing[0].paymentId; }
+      }
+      if (!paymentId) { throw new Error("No paymentId available for driverRef=" + driverRef + " cdrId=" + cdrId); }
+      const ih = "Idempotency-" + "Key";
+      const payment = await authedJson("/v1/operator/payments/cdrs", "POST", {
+        paymentId, cdrId, driverRef, energyKwh: kwh, kwhMillis: parseScaledInt(kwhRaw, 3),
+        finalMinor: parseScaledInt(amountRaw, 2), currency: "TRY", faultMode
+      }, { [ih]: "evj4-cdr-" + paymentId + "-" + cdrId });
+      const resolvedPayId = payment?.paymentId || paymentId;
+      evj4State.activePaymentId = resolvedPayId;
+      evj4State.paymentByDriver[driverRef] = resolvedPayId;
+      evj4State.paymentByCdr[cdrId] = resolvedPayId;
+      evj4State.paymentToCdr[resolvedPayId] = cdrId;
+      const s = await refreshEvj4State(driverRef, resolvedPayId, cdrId);
+      setEvj4Output({ lastAction: actionName, driverRef, cdrId, payment, invoice: s?.invoice || null,
+        spend: s?.spend || null, unpublishedCount: s?.unpublishedCount ?? 0 });
+    }
+    evj4Click("evj4CaptureBtn", () => submitEvj4Cdr("capture"));
+    evj4Click("evj4ReplayCdrBtn", () => submitEvj4Cdr("replay-cdr"));
+    evj4Click("evj4FlushOutboxBtn", async () => {
+      const driverRef = document.getElementById("evj4DriverRef").value.trim() || "d-1";
+      const cdrId = document.getElementById("evj4CdrId").value.trim() || "CDR-1";
+      await Promise.all([
+        authedJson("/v1/operator/payments/outbox/relay/flush", "POST", {}),
+        authedJson("/v1/operator/invoices/outbox/relay/flush", "POST", {})
+      ]);
+      const s = await refreshEvj4State(driverRef, evj4State.paymentByCdr[cdrId], cdrId);
+      setEvj4Output({ lastAction: "flush-outbox", driverRef, cdrId, payment: s?.payment || null,
+        invoice: s?.invoice || null, spend: s?.spend || null, unpublishedCount: s?.unpublishedCount ?? 0 });
+    });
+    evj4Click("evj4RefreshBtn", async () => {
+      const driverRef = document.getElementById("evj4DriverRef").value.trim() || "d-1";
+      const cdrId = document.getElementById("evj4CdrId").value.trim() || "CDR-1";
+      const s = await refreshEvj4State(driverRef, evj4State.paymentByCdr[cdrId], cdrId);
+      setEvj4Output({ lastAction: "refresh", driverRef, cdrId, payment: s?.payment || null,
+        invoice: s?.invoice || null, spend: s?.spend || null, unpublishedCount: s?.unpublishedCount ?? 0 });
+    });
 
     loadOidc();
   </script>

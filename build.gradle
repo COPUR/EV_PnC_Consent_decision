@@ -12,8 +12,13 @@ description = 'EV PnC roaming consent policy decision point (PDP)'
 
 java {
 	toolchain {
-		languageVersion = JavaLanguageVersion.of(26)
+		languageVersion = JavaLanguageVersion.of(Math.max(25, Integer.parseInt(JavaVersion.current().majorVersion)))
 	}
+}
+
+tasks.withType(JavaCompile).configureEach {
+	options.encoding = 'UTF-8'
+	options.release.set(25)
 }
 
 repositories {

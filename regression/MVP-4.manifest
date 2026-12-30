@@ -1,0 +1,61 @@
+# CON Family Cumulative Regression Manifest - MVP-4 (EV-J4-CAPTURE + Inherited MVP-1, MVP-2 & MVP-3)
+# Generated: 2026-12-07 | Kaneo: CON-49 | Policy: MVP-4 covers MVP-1 + MVP-2 + MVP-3 + MVP-4 without weakening
+
+[mvp]
+EV-J1 | EvJ1ConsentToPncJourneyTest (testkit live UI/OIDC/Registry/Decision) | PASS
+CON-P0-PLAYWRIGHT | e2e/con-p0-journey.mjs (8/8 checks) | PASS
+CON-P0-JAVA | ConP0JourneyTest | PASS
+UC-EV-04/05/08/09/11 | GherkinConformanceTest + ContractParityTest + ShippabilityScoreCalculatorTest | PASS
+
+[mvp2]
+EV-J2-REVOKE | e2e/ev-j2-revoke-journey.mjs (8/8 checks, .eval.sha256 locked) | PASS
+EV-J2-GHERKIN | e2e/ev-j2-revoke.feature (@mvp2 @EV-J2-REVOKE @UC-EV-11) | PASS
+
+[mvp3]
+EV-J3-OUTBOX | e2e/ev-j3-outbox-journey.mjs (3/3 scenarios, e2e/mvp3.eval.sha256 locked) | PASS
+EV-J3-GHERKIN | e2e/05_ev_j3_outbox.feature (@mvp @mvp3 @EV-J3-OUTBOX @evpnc @UC-EV-11) | PASS
+
+[mvp4]
+EV-J4-CAPTURE | e2e/ev-j4-capture-journey.mjs (4/4 scenarios, e2e/mvp4.eval.sha256 locked) | PASS
+EV-J4-GHERKIN | e2e/06_ev_j4_capture.feature (@mvp @mvp4 @EV-J4-CAPTURE @evpnc @UC-EV-04 @UC-EV-05 @UC-EV-08 @UC-EV-09) | PASS
+
+[decision-cumulative-suites]
+SmokeTest | PASS
+DecisionApiIntegrationTest | PASS
+OpenApiContractDriftTest | PASS
+OperatorRegistryProxyControllerTest | PASS
+OperatorCommerceProxyControllerTest | PASS
+PartnerWebhookReceiverControllerTest | PASS
+SecurityAndOriginUnitTest | PASS
+ConP0JourneyTest | PASS
+DecisionThroughputTest | PASS
+PostgresRedisConsentStoreTest | PASS
+ConsentReadModelStoreTest | PASS
+ConsentDecisionServiceTest | PASS
+ApiObservabilityAndSunsetFilterTest | PASS
+CumulativeRegressionManifestTest | PASS
+DeterministicEventIdTest | PASS
+InMemoryOutboxRepositoryTest | PASS
+PostgresOutboxRepositoryTest | PASS
+KafkaOutboxPublisherTest | PASS
+OutboxRelayServiceTest | PASS
+DecisionOutboxControllerTest | PASS
+AsyncDecisionAuditSinkTest | PASS
+
+[registry-cumulative-suites]
+SmokeTest | PASS
+CatalogueAndValidationEdgeCasesTest | PASS
+DecisionEvaluationIntegrationTest | PASS
+DecisionServiceExpiryTest | PASS
+DecisionProjectionBridgeIntegrationTest | PASS
+GrantLifecycleIntegrationTest | PASS
+NoticesIntegrationTest | PASS
+HttpPropagationDispatcherTest | PASS
+PropagationIntegrationTest | PASS
+PropagationMultiPartnerIntegrationTest | PASS
+PropagationServiceTest | PASS
+ReceiptIntegrationTest | PASS
+RightsIntegrationTest | PASS
+BearerJwtAuthFilterTest | PASS
+MultiTenantIsolationIntegrationTest | PASS
+CumulativeRegressionManifestTest | PASS

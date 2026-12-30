@@ -27,6 +27,7 @@ public class DecisionController {
     public static final String HEADER_TENANT_ID = "X-Tenant-Id";
     public static final String HEADER_CORRELATION_ID = "X-Correlation-Id";
     public static final String HEADER_TRACEPARENT = "traceparent";
+    public static final String HEADER_MANDATE_ID = "X-Mandate-Id";
 
     private final ConsentDecisionService decisionService;
 
@@ -39,6 +40,7 @@ public class DecisionController {
             @RequestHeader(HEADER_TENANT_ID) String tenantId,
             @RequestHeader(value = HEADER_CORRELATION_ID, required = false) String correlationHeader,
             @RequestHeader(value = HEADER_TRACEPARENT, required = false) String traceparent,
+            @RequestHeader(value = HEADER_MANDATE_ID, required = false) String mandateId,
             @RequestBody DecisionEvaluationRequest request) {
         if (tenantId == null || tenantId.isBlank()) {
             throw new DecisionApiException(HttpStatus.BAD_REQUEST, "TENANT_HEADER_BLANK",
@@ -56,7 +58,8 @@ public class DecisionController {
                 request.purposeCode(),
                 request.requestedDataCategories(),
                 correlationId,
-                traceparent));
+                traceparent,
+                mandateId));
 
         CacheControl cacheControl = response.outcome() == DecisionOutcome.ALLOW
                 ? CacheControl.maxAge(response.ttlSeconds(), TimeUnit.SECONDS).cachePrivate()

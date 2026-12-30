@@ -1,0 +1,167 @@
+openapi: 3.1.0
+jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
+info:
+  title: EV PnC Consent Decision Service API
+  version: 1.0.0
+  summary: Fail-closed Policy Decision Point (PDP), grant issuance, receipts, and session cap authorization.
+  description: |
+    Service-scoped OpenAPI 3.1.0 contract for `EV_PnC_Consent_decision` (`CON-36`, `CON-39`),
+    supporting EV-J1..EV-J4 agent journeys with `X-Mandate-Id` propagation and `Idempotency-Key` safety.
+servers:
+  - url: https://decision.consent.evpnc.example
+    description: Turkiye production PDP endpoint (OAuth2 Bearer JWT)
+security:
+  - bearerJwt: []
+paths:
+  /v1/decisions/evaluate:
+    post:
+      operationId: evaluateConsentDecision
+      summary: Evaluate fail-closed consent decision (p95 <= 50 ms)
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/CorrelationIdHeader'
+        - $ref: '#/components/parameters/MandateIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DecisionEvaluateRequest'
+      responses:
+        '200':
+          description: Fail-closed ALLOW or DENY decision response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecisionResponse'
+        '400':
+          description: Validation error (RFC 9457 ProblemDetails)
+  /v1/grants:
+    post:
+      operationId: createDecisionGrant
+      summary: Issue an active consent grant projection and signed ES256 receipt
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+        - $ref: '#/components/parameters/MandateIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [driverRef]
+              properties:
+                driverRef: { type: string }
+                hubId: { type: string }
+                purposeCode: { type: string }
+                dataCategories:
+                  type: array
+                  items: { type: string }
+                safeguardId: { type: string, format: uuid }
+                emaid: { type: string }
+                spendCapMinor: { type: integer, format: int64 }
+      responses:
+        '201':
+          description: Grant created (or idempotently replayed for identical payload)
+        '409':
+          description: Idempotency-Key reused with conflicting payload (`IDEMPOTENCY_KEY_CONFLICT`)
+  /v1/grants/{grantId}/receipt:
+    get:
+      operationId: getDecisionGrantReceipt
+      summary: Retrieve ISO/IEC TS 27560 ES256 consent receipt for a grant
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - name: grantId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Verified receipt envelope
+        '404':
+          description: Grant not found
+  /v1/sessions/authorize:
+    post:
+      operationId: authorizeConsentedSession
+      summary: Authorize and debit a consented EV charging session under daily spend cap
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+        - $ref: '#/components/parameters/MandateIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [driverRef]
+              properties:
+                driverRef: { type: string }
+                hubId: { type: string }
+                emaid: { type: string }
+                purposeCode: { type: string }
+                requestedDataCategories:
+                  type: array
+                  items: { type: string }
+                amountMinor: { type: integer, format: int64 }
+                currency: { type: string }
+      responses:
+        '200':
+          description: Session authorization result (`CAPTURED`, `CAP_EXCEEDED`, or `DENIED`)
+        '409':
+          description: Idempotency-Key reused with conflicting payload (`IDEMPOTENCY_KEY_CONFLICT`)
+components:
+  securitySchemes:
+    bearerJwt:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    TenantIdHeader:
+      name: X-Tenant-Id
+      in: header
+      required: true
+      schema: { type: string }
+    CorrelationIdHeader:
+      name: X-Correlation-Id
+      in: header
+      required: false
+      schema: { type: string }
+    IdempotencyKeyHeader:
+      name: Idempotency-Key
+      in: header
+      required: false
+      schema: { type: string }
+    MandateIdHeader:
+      name: X-Mandate-Id
+      in: header
+      required: false
+      schema:
+        type: string
+        pattern: '^mnd-[a-z0-9-]+$'
+  schemas:
+    DecisionEvaluateRequest:
+      type: object
+      required: [driverRef, hubId, purposeCode, requestedDataCategories]
+      properties:
+        driverRef: { type: string }
+        hubId: { type: string }
+        purposeCode: { type: string }
+        requestedDataCategories:
+          type: array
+          items: { type: string }
+        correlationId: { type: string }
+    DecisionResponse:
+      type: object
+      required: [decisionId, outcome, reasonCode, ttlSeconds, failClosed, evaluatedAt]
+      properties:
+        decisionId: { type: string, format: uuid }
+        outcome: { type: string, enum: [ALLOW, DENY] }
+        reasonCode: { type: string }
+        ttlSeconds: { type: integer }
+        failClosed: { type: boolean }
+        grantId: { type: string, format: uuid, nullable: true }
+        safeguardId: { type: string, format: uuid, nullable: true }
+        evaluatedAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }

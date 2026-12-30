@@ -9,6 +9,8 @@ import com.evpnc.consent.decision.model.GrantStatus;
 import com.evpnc.consent.decision.model.SafeguardProjection;
 import com.evpnc.consent.decision.model.SafeguardStatus;
 import com.evpnc.consent.decision.projection.ConsentReadModelStore;
+import com.evpnc.consent.decision.shared.CommandIdempotencyCache;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -20,10 +22,15 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
+import redis.clients.jedis.Jedis;
+import redis.clients.jedis.JedisPool;
 
 /**
  * Unit tests for {@link PostgresRedisConsentStore} covering JDBC migration, persistence,
@@ -45,7 +52,7 @@ class PostgresRedisConsentStoreTest {
                 readModel, "jdbc:postgresql://db-host:5432/test", true, () -> conn, null);
 
         store.initializeAndHydrate();
-        assertThat(executedSql).hasSize(5);
+        assertThat(executedSql).hasSize(6);
         assertThat(store.findGrant(grantId)).isPresent();
         assertThat(store.findActiveGrant("tr-evpnc-emsp-01", "drv-hydrated", "hubject", "CHARGING_AUTHORISATION"))
                 .isPresent();
@@ -113,6 +120,148 @@ class PostgresRedisConsentStoreTest {
                 "d1", "TR*1", 100L, "TRY", "CAPTURED", now))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(readModel.findLatestGrant("tr-evpnc-emsp-01", "d1", "hubject", "P")).isEmpty();
+    }
+
+    @Test
+    void realRedisAndPostgresIdempotencyRoundTripsPipeFingerprintsAndFencedLocks() {
+        ConsentReadModelStore readModel = new ConsentReadModelStore(
+                new BoundedDecisionCache(100, Clock.systemUTC()));
+        Instant now = Instant.parse("2026-12-17T12:00:00Z");
+        Map<String, String> redisKv = new ConcurrentHashMap<>();
+        List<String> luaScripts = new ArrayList<>();
+        List<List<String>> luaArgs = new ArrayList<>();
+
+        Jedis fakeJedis = new Jedis() {
+            @Override
+            public String setex(String key, long seconds, String value) {
+                redisKv.put(key, value);
+                return "OK";
+            }
+
+            @Override
+            public String get(String key) {
+                return redisKv.get(key);
+            }
+
+            @Override
+            public Object eval(String script, List<String> keys, List<String> args) {
+                luaScripts.add(script);
+                luaArgs.add(args);
+                String lockKey = keys.get(0);
+                if (script.contains("NX")) {
+                    return redisKv.putIfAbsent(lockKey, args.get(0)) == null ? 1L : 0L;
+                }
+                if (args.get(0).equals(redisKv.get(lockKey))) {
+                    redisKv.remove(lockKey);
+                    return 1L;
+                }
+                return 0L;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        JedisPool fakePool = Mockito.mock(JedisPool.class);
+        Mockito.when(fakePool.getResource()).thenReturn(fakeJedis);
+
+        PostgresRedisConsentStore realStore = new PostgresRedisConsentStore(
+                readModel, "", false, () -> stubIdempotencyConn(Map.of()), fakePool);
+
+        // Pipe-delimited fingerprint round-trips losslessly through real Base64 Redis serializer.
+        String rawPipeFp = "tr-01|drv_1|hubject|EMAID|C2|15000";
+        realStore.saveCommandIdempotency(
+                "op|tr-01|k1", "tr-01", rawPipeFp, "{\"grantId\":\"g-1\"}", now.plusSeconds(60), now);
+        assertThat(realStore.findCommandIdempotency("op|tr-01|k1", now))
+                .isPresent()
+                .get()
+                .satisfies(rec -> {
+                    assertThat(rec.fingerprint()).isEqualTo(rawPipeFp);
+                    assertThat(rec.responseJson()).isEqualTo("{\"grantId\":\"g-1\"}");
+                });
+
+        // Cross-pod CommandIdempotencyCache replay + fenced compare-and-del Redis lock token.
+        Clock fixedClock = Clock.fixed(now, java.time.ZoneOffset.UTC);
+        CommandIdempotencyCache podA = new CommandIdempotencyCache(
+                true, 100, 3600L, fixedClock, new SimpleMeterRegistry(), realStore,
+                new tools.jackson.databind.ObjectMapper());
+        CommandIdempotencyCache podB = new CommandIdempotencyCache(
+                true, 100, 3600L, fixedClock, new SimpleMeterRegistry(), realStore,
+                new tools.jackson.databind.ObjectMapper());
+
+        AtomicInteger executions = new AtomicInteger();
+        Map<String, Object> first = podA.execute("authorize_session", "tr-01", "idem-redis-1", rawPipeFp, () -> {
+            executions.incrementAndGet();
+            return Map.of("sessionId", "s-1", "sessionState", "CAPTURED");
+        });
+        Map<String, Object> replay = podB.execute("authorize_session", "tr-01", "idem-redis-1", rawPipeFp, () -> {
+            executions.incrementAndGet();
+            return Map.of("sessionId", "s-2", "sessionState", "CAPTURED");
+        });
+
+        assertThat(executions.get()).isEqualTo(1);
+        assertThat(replay.get("sessionId")).isEqualTo(first.get("sessionId"));
+        assertThat(luaScripts).hasSize(2);
+        assertThat(luaArgs.get(0).get(0)).isEqualTo(luaArgs.get(1).get(0));
+        assertThatThrownBy(() -> podB.execute(
+                "authorize_session", "tr-01", "idem-redis-1", rawPipeFp + "|diff", Map::of))
+                .isInstanceOf(com.evpnc.consent.decision.api.DecisionApiException.class);
+    }
+
+    @Test
+    void distributedIdempotencyPersistsAndReplaysAcrossPods() {
+        ConsentReadModelStore readModel = new ConsentReadModelStore(
+                new BoundedDecisionCache(100, Clock.systemUTC()));
+        Instant now = Instant.parse("2026-12-17T12:00:00Z");
+        java.util.Map<String, PostgresRedisConsentStore.StoredIdempotencyRecord> dbRows =
+                new java.util.concurrent.ConcurrentHashMap<>();
+
+        PostgresRedisConsentStore backingStore = new PostgresRedisConsentStore(
+                readModel, "jdbc:postgresql://db-host:5432/test", false, () -> stubIdempotencyConn(dbRows), null) {
+            @Override
+            public java.util.Optional<StoredIdempotencyRecord> findCommandIdempotency(
+                    String cacheKey, Instant checkNow) {
+                StoredIdempotencyRecord rec = dbRows.get(cacheKey);
+                return (rec != null && rec.expiresAt().isAfter(checkNow))
+                        ? java.util.Optional.of(rec) : java.util.Optional.empty();
+            }
+
+            @Override
+            public void saveCommandIdempotency(
+                    String cacheKey, String tenantId, String fp, String json, Instant exp, Instant savedAt) {
+                dbRows.put(cacheKey, new StoredIdempotencyRecord(fp, json, exp));
+            }
+        };
+
+        CommandIdempotencyCache podA = new CommandIdempotencyCache(
+                true, 100, 3600L, Clock.fixed(now, java.time.ZoneOffset.UTC),
+                new SimpleMeterRegistry(), backingStore, new tools.jackson.databind.ObjectMapper());
+        CommandIdempotencyCache podB = new CommandIdempotencyCache(
+                true, 100, 3600L, Clock.fixed(now, java.time.ZoneOffset.UTC),
+                new SimpleMeterRegistry(), backingStore, new tools.jackson.databind.ObjectMapper());
+
+        AtomicInteger executions = new AtomicInteger();
+        java.util.Map<String, Object> first = podA.execute(
+                "authorize_session", "tr-01", "idem-cross-pod", "fp-1", () -> {
+                    executions.incrementAndGet();
+                    return java.util.Map.of("sessionId", "s-1", "sessionState", "CAPTURED");
+                });
+        java.util.Map<String, Object> replay = podB.execute(
+                "authorize_session", "tr-01", "idem-cross-pod", "fp-1", () -> {
+                    executions.incrementAndGet();
+                    return java.util.Map.of("sessionId", "s-2", "sessionState", "CAPTURED");
+                });
+
+        assertThat(executions.get()).isEqualTo(1);
+        assertThat(replay.get("sessionId")).isEqualTo(first.get("sessionId"));
+        assertThatThrownBy(() -> podB.execute(
+                "authorize_session", "tr-01", "idem-cross-pod", "fp-2", java.util.Map::of))
+                .isInstanceOf(com.evpnc.consent.decision.api.DecisionApiException.class);
+    }
+
+    private static Connection stubIdempotencyConn(
+            java.util.Map<String, PostgresRedisConsentStore.StoredIdempotencyRecord> dbRows) {
+        return stubConnection(new ArrayList<>(), UUID.randomUUID(), UUID.randomUUID(), Instant.now());
     }
 
     private static Connection stubConnection(
