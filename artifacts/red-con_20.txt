@@ -1,0 +1,36 @@
+To honour the JVM settings for this build a single-use Daemon process will be forked. For more on this, please refer to https://docs.gradle.org/9.8.2/userguide/gradle_daemon.html#sec:disabling_the_daemon in the Gradle documentation.
+Daemon will be stopped at the end of the build 
+> Task :compileJava UP-TO-DATE
+> Task :processResources UP-TO-DATE
+> Task :classes UP-TO-DATE
+> Task :compileTestJava
+> Task :processTestResources UP-TO-DATE
+> Task :testClasses
+OpenJDK 64-Bit Server VM warning: Sharing is only supported for boot loader classes because bootstrap classpath has been appended
+
+> Task :test
+
+TenantIsolationAndBrandingAcceptanceTest > tenantPortalIsolatesConsentDataAndAppliesPerEmspBranding() FAILED
+    java.lang.AssertionError at TenantIsolationAndBrandingAcceptanceTest.java:113
+
+TenantIsolationAndBrandingAcceptanceTest > rerunningBrandingProvisioningIsIdempotent() FAILED
+    java.lang.AssertionError at TenantIsolationAndBrandingAcceptanceTest.java:295
+
+TenantIsolationAndBrandingAcceptanceTest > invalidBrandingInputFailsClosedWithoutWritingPartialState() FAILED
+    java.lang.AssertionError at TenantIsolationAndBrandingAcceptanceTest.java:248
+
+4 tests completed, 3 failed
+
+> Task :test FAILED
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':test'.
+> There were failing tests. See the report at: file:///home/alicopur.guest/grok-handover/var/agy-workspaces/CON/run-7la9i6qk/EV_PnC_Consent_decision/build/reports/tests/test/index.html
+
+* Try:
+> Run with --scan to get full insights from a Build Scan (powered by Develocity).
+
+BUILD FAILED in 23s
+5 actionable tasks: 2 executed, 3 up-to-date
