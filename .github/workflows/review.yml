@@ -20,6 +20,7 @@ jobs:
     uses: COPUR/EV_PNC_infra-modules/.github/workflows/ci-reviewer.yml@d186d8f0c64fd3395df8309cd0c882dc2bcec641 # EV_PNC_infra-modules
     with:
       reviewer-ref: d186d8f0c64fd3395df8309cd0c882dc2bcec641 # same commit as above; selects the reviewer script
+      runner: copur-free
       req-id-pattern: "RC-[0-9]+" # requirement ID in PR titles in EV_PnC_Consent_* repos
     secrets:
       gemini-api-key: ${{ secrets.GEMINI_API_KEY }}
