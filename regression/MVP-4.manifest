@@ -41,7 +41,14 @@ KafkaOutboxPublisherTest | PASS
 OutboxRelayServiceTest | PASS
 DecisionOutboxControllerTest | PASS
 AsyncDecisionAuditSinkTest | PASS
+WalkingSkeletonAcceptanceTest | PASS
+EvJourneyManifestAndIdempotencyIntegrationTest | PASS
+RedisL2DecisionCacheTest | PASS
+ConsentEventsKafkaConsumerTest | PASS
+PdpScaleSloIntegrationTest | PASS
+TenantRlsSessionTest | PASS
 GoldenPrinciplesAdditionsLockedTest | PASS
+Con54CiGovernanceTest | PASS
 
 [registry-cumulative-suites]
 SmokeTest | PASS
