@@ -390,8 +390,17 @@ public class PostgresRedisConsentStore {
         GrantProjection incoming = Objects.requireNonNull(
                 revokedRecord.projection(), "projection must not be null");
         if (databaseUrl.isBlank()) {
-            saveGrant(revokedRecord);
-            return true;
+            synchronized (grantRecords) {
+                GrantRecord existing = grantRecords.get(incoming.grantId());
+                if (existing == null
+                        || !existing.projection().tenantId().equals(incoming.tenantId())
+                        || existing.projection().status() != GrantStatus.ACTIVE
+                        || existing.projection().version() != expectedVersion) {
+                    return false;
+                }
+                saveGrant(revokedRecord);
+                return true;
+            }
         }
         String sql = "UPDATE consent_grants SET version = ?, status = 'REVOKED', "
                 + "revoked_at = COALESCE(revoked_at, ?), updated_at = ? "

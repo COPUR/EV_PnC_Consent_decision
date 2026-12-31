@@ -12,7 +12,7 @@ Part of the **EV Owners Roaming Consent** project: a central, neutral consent re
 - **Bounded TTL/LRU Cache & Fail-Closed Evaluation (`cache`, `service`)**: `BoundedDecisionCache` caches `ALLOW` decisions up to `min(ttl, grantExpiry, safeguardExpiry, 900s)` and evicts immediately on revocation; `DENY` is never cached (`Cache-Control: no-store`).
 - **REST Endpoints (`api`)**:
   - `POST /v1/decisions/evaluate` (canonical OpenAPI 3.1 path + `POST /v1/decisions:evaluate` alias, propagating `X-Mandate-Id` into `ev.consent.decision-logged.v1` CloudEvents `mandateid`)
-  - `POST /v1/grants`, `GET /v1/grants/{grantId}/receipt`, `POST /v1/sessions/authorize` (honoring `Idempotency-Key` + `X-Mandate-Id`)
+  - `POST /v1/grants`, `GET /v1/grants/{grantId}/receipt`, `POST /v1/grants/{grantId}/revoke`, `GET /v1/grants/{grantId}/revocation-audit`, `POST /v1/sessions/authorize` (honoring `Idempotency-Key` + `X-Mandate-Id`)
   - `POST /v1/projections/grants`, `POST /v1/projections/safeguards`
   - `/actuator/health`, `/actuator/health/liveness`, `/actuator/health/readiness`
 

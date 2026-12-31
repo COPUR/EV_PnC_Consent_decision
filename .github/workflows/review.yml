@@ -17,9 +17,9 @@ concurrency:
 
 jobs:
   review:
-    uses: COPUR/EV_PNC_infra-modules/.github/workflows/ci-reviewer.yml@d186d8f0c64fd3395df8309cd0c882dc2bcec641 # EV_PNC_infra-modules
+    uses: COPUR/EV_PNC_infra-modules/.github/workflows/ci-reviewer.yml@07711e3e384eb1c4659875272266735fad5d033e # EV_PNC_infra-modules
     with:
-      reviewer-ref: d186d8f0c64fd3395df8309cd0c882dc2bcec641 # same commit as above; selects the reviewer script
+      reviewer-ref: 07711e3e384eb1c4659875272266735fad5d033e # same commit as above; selects the reviewer script
       runner: copur-free
       req-id-pattern: "RC-[0-9]+" # requirement ID in PR titles in EV_PnC_Consent_* repos
     secrets:

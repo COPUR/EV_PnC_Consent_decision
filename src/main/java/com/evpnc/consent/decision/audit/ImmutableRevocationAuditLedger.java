@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
@@ -51,12 +52,13 @@ public class ImmutableRevocationAuditLedger implements AutoCloseable {
         Objects.requireNonNull(driverRef, "driverRef must not be null");
         Objects.requireNonNull(hubId, "hubId must not be null");
         Objects.requireNonNull(reason, "reason must not be null");
-        Objects.requireNonNull(revokedAt, "revokedAt must not be null");
+        Instant effectiveRevokedAt = Objects.requireNonNull(revokedAt, "revokedAt must not be null")
+                .truncatedTo(ChronoUnit.MILLIS);
         String normalizedKey = idempotencyKey == null ? "" : idempotencyKey.trim();
 
         if (durableStore != null) {
             return durableStore.append(
-                    grantId, normalizedTenant, driverRef, hubId, normalizedKey, reason, revokedAt);
+                    grantId, normalizedTenant, driverRef, hubId, normalizedKey, reason, effectiveRevokedAt);
         }
 
         List<RevocationAuditEntry> chain = chainsByTenant.computeIfAbsent(
@@ -67,7 +69,7 @@ public class ImmutableRevocationAuditLedger implements AutoCloseable {
             UUID entryId = UUID.randomUUID();
             String entryHash = computeHash(
                     entryId, nextSequence, grantId, normalizedTenant, driverRef, hubId,
-                    normalizedKey, reason, revokedAt, previousHash);
+                    normalizedKey, reason, effectiveRevokedAt, previousHash);
             RevocationAuditEntry entry = new RevocationAuditEntry(
                     entryId,
                     nextSequence,
@@ -77,7 +79,7 @@ public class ImmutableRevocationAuditLedger implements AutoCloseable {
                     hubId,
                     normalizedKey,
                     reason,
-                    revokedAt,
+                    effectiveRevokedAt,
                     previousHash,
                     entryHash);
             chain.add(entry);

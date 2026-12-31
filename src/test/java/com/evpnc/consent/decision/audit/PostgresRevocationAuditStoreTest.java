@@ -3,8 +3,13 @@ package com.evpnc.consent.decision.audit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.evpnc.consent.decision.HealthProbe;
 import com.evpnc.consent.decision.config.DecisionConfiguration;
+import com.sun.net.httpserver.HttpServer;
 import java.lang.reflect.Proxy;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -50,7 +55,10 @@ class PostgresRevocationAuditStoreTest {
                 .contains("uq_revocation_audit_tenant_prev")
                 .contains("uq_revocation_audit_entry_hash");
         assertThat(executedSql.get(3)).contains("forbid_revocation_audit_mutation");
-        assertThat(executedSql.get(4)).contains("BEFORE UPDATE OR DELETE");
+        assertThat(executedSql.get(4))
+                .contains("BEFORE UPDATE OR DELETE")
+                .contains("BEFORE TRUNCATE")
+                .contains("trg_forbid_revocation_audit_truncate");
         assertThat(commits.get()).isEqualTo(1);
 
         ImmutableRevocationAuditLedger podALedger = new ImmutableRevocationAuditLedger(store);
@@ -60,11 +68,13 @@ class PostgresRevocationAuditStoreTest {
 
         UUID grant1 = UUID.randomUUID();
         UUID grant2 = UUID.randomUUID();
+        Instant subMilliNow = Instant.parse("2026-12-30T21:00:00.123999999Z");
         RevocationAuditEntry first = podALedger.append(
-                grant1, " TR-EVPNC-EMSP-01 ", "drv_pg_01", "hubject", "idem-pg-1", "USER_REVOKED", NOW);
+                grant1, " TR-EVPNC-EMSP-01 ", "drv_pg_01", "hubject", "idem-pg-1", "USER_REVOKED", subMilliNow);
         RevocationAuditEntry second = podBLedger.append(
                 grant2, TENANT, "drv_pg_02", "gireve", null, "OPERATOR_REVOKED", NOW.plusSeconds(5));
 
+        assertThat(first.revokedAt()).isEqualTo(Instant.parse("2026-12-30T21:00:00.123Z"));
         assertThat(first.sequence()).isEqualTo(1L);
         assertThat(first.previousHash()).isEqualTo(ImmutableRevocationAuditLedger.GENESIS_HASH);
         assertThat(second.sequence()).isEqualTo(2L);
@@ -125,12 +135,60 @@ class PostgresRevocationAuditStoreTest {
         downStore.close();
 
         DecisionConfiguration cfg = new DecisionConfiguration();
-        try (ImmutableRevocationAuditLedger local = cfg.immutableRevocationAuditLedger("", "", "", false)) {
+        try (ImmutableRevocationAuditLedger local = cfg.immutableRevocationAuditLedger(
+                "", "", "", true, "", "", "", false, "local")) {
             assertThat(local.isDurable()).isFalse();
         }
-        assertThatThrownBy(() -> cfg.immutableRevocationAuditLedger("", "", "", true))
+        assertThatThrownBy(() -> cfg.immutableRevocationAuditLedger(
+                "", "", "", true, "", "", "", true, "local"))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("DATABASE_URL required");
+        assertThatThrownBy(() -> cfg.immutableRevocationAuditLedger(
+                "", "", "", true, "", "", "", false, "production"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("DATABASE_URL required");
+        assertThatThrownBy(() -> cfg.immutableRevocationAuditLedger(
+                "", "", "", false,
+                "jdbc:postgresql://pg:5432/consent", "grant_writer", "pw", true, "production"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("REVOCATION_AUDIT_DATABASE_USER");
+        assertThatThrownBy(() -> cfg.immutableRevocationAuditLedger(
+                "jdbc:postgresql://pg:5432/consent?sslmode=require", "grant_writer", "pw", false,
+                "jdbc:postgresql://pg:5432/consent", "grant_writer", "pw", true, "production"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("REVOCATION_AUDIT_DATABASE_USER");
+    }
+
+    @Test
+    void distrolessHealthProbeChecksReadinessEndpointAndPortDefaults() throws Exception {
+        assertThat(HealthProbe.parsePort(null)).isEqualTo(8080);
+        assertThat(HealthProbe.parsePort(" ")).isEqualTo(8080);
+        assertThat(HealthProbe.parsePort("invalid")).isEqualTo(8080);
+        assertThat(HealthProbe.parsePort("70000")).isEqualTo(8080);
+        assertThat(HealthProbe.parsePort("18100")).isEqualTo(18100);
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/up", ex -> {
+            byte[] body = "{\"status\":\"UP\"}".getBytes(StandardCharsets.UTF_8);
+            ex.sendResponseHeaders(200, body.length);
+            ex.getResponseBody().write(body);
+            ex.close();
+        });
+        server.createContext("/down", ex -> {
+            byte[] body = "{\"status\":\"OUT_OF_SERVICE\"}".getBytes(StandardCharsets.UTF_8);
+            ex.sendResponseHeaders(503, body.length);
+            ex.getResponseBody().write(body);
+            ex.close();
+        });
+        server.start();
+        try {
+            int port = server.getAddress().getPort();
+            assertThat(HealthProbe.probe(URI.create("http://127.0.0.1:" + port + "/up"))).isTrue();
+            assertThat(HealthProbe.probe(URI.create("http://127.0.0.1:" + port + "/down"))).isFalse();
+        } finally {
+            server.stop(0);
+        }
+        assertThat(HealthProbe.probe(URI.create("http://127.0.0.1:1/unreachable"))).isFalse();
     }
 
     private static Connection fakePostgresConnection(

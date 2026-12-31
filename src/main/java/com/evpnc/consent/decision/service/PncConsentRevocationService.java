@@ -14,6 +14,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -22,6 +23,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.locks.ReentrantLock;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import tools.jackson.databind.ObjectMapper;
 
@@ -36,11 +40,14 @@ public class PncConsentRevocationService {
     public static final String METRIC_REPLAY = "evpnc.decision.revocation.idempotency.replay";
     public static final String METRIC_REJECTED = "evpnc.decision.revocation.rejected";
 
+    private static final Logger LOG = LoggerFactory.getLogger(PncConsentRevocationService.class);
     private static final String OPERATION_REVOKE_GRANT = "revoke_grant";
     private static final int DEFAULT_MAX_IDEMPOTENCY_ENTRIES = 10000;
     private static final long DEFAULT_IDEMPOTENCY_TTL_SECONDS = 3600L;
     private static final long DISTRIBUTED_LOCK_TTL_MS = 5000L;
     private static final int MAX_REASON_LENGTH = 512;
+    private static final int MAX_IDEMPOTENCY_KEY_LENGTH = 128;
+    private static final int TENANT_LOCK_STRIPES = 64;
 
     private final PostgresRedisConsentStore consentStore;
     private final ImmutableRevocationAuditLedger auditLedger;
@@ -52,7 +59,7 @@ public class PncConsentRevocationService {
     private final Counter replayCounter;
     private final ObjectMapper objectMapper;
     private final Map<String, IdempotentRevocationRecord> idempotencyStore;
-    private final Object revocationMonitor = new Object();
+    private final ReentrantLock[] tenantLocks = createTenantLocks();
 
     public PncConsentRevocationService(
             PostgresRedisConsentStore consentStore,
@@ -106,13 +113,15 @@ public class PncConsentRevocationService {
         }
         String normalizedTenant = normalizeTenant(command.tenantId());
         String normalizedReason = validateReason(command.reason());
-        String normalizedKey = command.idempotencyKey() == null ? "" : command.idempotencyKey().trim();
+        String normalizedKey = validateIdempotencyKey(command.idempotencyKey());
         String fingerprint = computeFingerprint(normalizedTenant, command.grantId(), normalizedReason);
         String cacheKey = normalizedKey.isEmpty()
                 ? ""
                 : OPERATION_REVOKE_GRANT + "|" + normalizedTenant + "|" + normalizedKey;
 
-        synchronized (revocationMonitor) {
+        ReentrantLock tenantLock = lockForTenant(normalizedTenant);
+        tenantLock.lock();
+        try {
             Instant now = clock.instant();
             if (!cacheKey.isEmpty()) {
                 Optional<RevocationResult> replayed = lookupReplay(cacheKey, fingerprint, now);
@@ -150,6 +159,8 @@ public class PncConsentRevocationService {
                     consentStore.releaseIdempotencyLock(cacheKey, lockToken);
                 }
             }
+        } finally {
+            tenantLock.unlock();
         }
     }
 
@@ -172,7 +183,7 @@ public class PncConsentRevocationService {
             throw reject(HttpStatus.CONFLICT, "GRANT_ALREADY_REVOKED",
                     "Consent grant is already revoked: " + grantId);
         }
-        Instant revokedAt = clock.instant();
+        Instant revokedAt = clock.instant().truncatedTo(ChronoUnit.MILLIS);
         if (current.status() == GrantStatus.EXPIRED
                 || (current.expiresAt() != null && !current.expiresAt().isAfter(revokedAt))) {
             throw reject(HttpStatus.CONFLICT, "GRANT_ALREADY_EXPIRED",
@@ -208,14 +219,21 @@ public class PncConsentRevocationService {
                     "Consent grant was concurrently revoked: " + grantId);
         }
 
-        RevocationAuditEntry entry = auditLedger.append(
-                revokedProjection.grantId(),
-                normalizedTenant,
-                revokedProjection.driverRef(),
-                revokedProjection.hubId(),
-                normalizedKey,
-                normalizedReason,
-                revokedAt);
+        RevocationAuditEntry entry;
+        try {
+            entry = auditLedger.append(
+                    revokedProjection.grantId(),
+                    normalizedTenant,
+                    revokedProjection.driverRef(),
+                    revokedProjection.hubId(),
+                    normalizedKey,
+                    normalizedReason,
+                    revokedAt);
+        } catch (RuntimeException ex) {
+            LOG.error("Revocation audit append failed after grant transition: grantId={} tenantId={}",
+                    revokedProjection.grantId(), normalizedTenant, ex);
+            throw ex;
+        }
 
         RevocationResult result = new RevocationResult(
                 revokedProjection.grantId(),
@@ -228,7 +246,9 @@ public class PncConsentRevocationService {
 
         if (!cacheKey.isEmpty()) {
             Instant expiresAt = revokedAt.plusSeconds(idempotencyTtlSeconds);
-            idempotencyStore.put(cacheKey, new IdempotentRevocationRecord(fingerprint, result, expiresAt));
+            synchronized (idempotencyStore) {
+                idempotencyStore.put(cacheKey, new IdempotentRevocationRecord(fingerprint, result, expiresAt));
+            }
             if (consentStore.hasDistributedIdempotencyBacking()) {
                 String json = objectMapper.writeValueAsString(result);
                 consentStore.saveCommandIdempotency(
@@ -240,10 +260,13 @@ public class PncConsentRevocationService {
     }
 
     private Optional<RevocationResult> lookupReplay(String cacheKey, String expectedFingerprint, Instant now) {
-        IdempotentRevocationRecord local = idempotencyStore.get(cacheKey);
-        if (local != null && !local.expiresAt().isAfter(now)) {
-            idempotencyStore.remove(cacheKey);
-            local = null;
+        IdempotentRevocationRecord local;
+        synchronized (idempotencyStore) {
+            local = idempotencyStore.get(cacheKey);
+            if (local != null && !local.expiresAt().isAfter(now)) {
+                idempotencyStore.remove(cacheKey);
+                local = null;
+            }
         }
         if (local != null) {
             assertSamePayload(local.fingerprint(), expectedFingerprint);
@@ -256,12 +279,18 @@ public class PncConsentRevocationService {
                 PostgresRedisConsentStore.StoredIdempotencyRecord stored = durable.get();
                 assertSamePayload(stored.fingerprint(), expectedFingerprint);
                 RevocationResult parsed = objectMapper.readValue(stored.responseJson(), RevocationResult.class);
-                idempotencyStore.put(cacheKey, new IdempotentRevocationRecord(
-                        stored.fingerprint(), parsed, stored.expiresAt()));
+                synchronized (idempotencyStore) {
+                    idempotencyStore.put(cacheKey, new IdempotentRevocationRecord(
+                            stored.fingerprint(), parsed, stored.expiresAt()));
+                }
                 return Optional.of(parsed.asReplay());
             }
         }
         return Optional.empty();
+    }
+
+    public boolean isAuditChainValid(String tenantId) {
+        return auditLedger.verifyChain(normalizeTenant(tenantId));
     }
 
     public AuditTrailView getAuditTrail(String tenantId, UUID grantId) {
@@ -281,9 +310,33 @@ public class PncConsentRevocationService {
     }
 
     public void clearIdempotencyCache() {
-        synchronized (revocationMonitor) {
+        synchronized (idempotencyStore) {
             idempotencyStore.clear();
         }
+    }
+
+    private ReentrantLock lockForTenant(String normalizedTenant) {
+        return tenantLocks[Math.floorMod(normalizedTenant.hashCode(), tenantLocks.length)];
+    }
+
+    private static ReentrantLock[] createTenantLocks() {
+        ReentrantLock[] locks = new ReentrantLock[TENANT_LOCK_STRIPES];
+        for (int i = 0; i < locks.length; i++) {
+            locks[i] = new ReentrantLock();
+        }
+        return locks;
+    }
+
+    private String validateIdempotencyKey(String idempotencyKey) {
+        if (idempotencyKey == null) {
+            return "";
+        }
+        String trimmed = idempotencyKey.trim();
+        if (trimmed.length() > MAX_IDEMPOTENCY_KEY_LENGTH) {
+            throw reject(HttpStatus.BAD_REQUEST, "INVALID_REVOCATION_REQUEST",
+                    "Idempotency-Key exceeds maximum length of " + MAX_IDEMPOTENCY_KEY_LENGTH);
+        }
+        return trimmed;
     }
 
     private void assertSamePayload(String storedFingerprint, String incomingFingerprint) {

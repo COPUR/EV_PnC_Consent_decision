@@ -111,12 +111,14 @@ paths:
                 $ref: '#/components/schemas/RevocationResponse'
         '400':
           description: Invalid revocation request (`INVALID_REVOCATION_REQUEST`)
+        '401':
+          description: Missing or invalid OAuth2 Bearer JWT (`MISSING_BEARER_TOKEN`, `INVALID_TOKEN`)
         '403':
-          description: Cross-tenant revocation rejected (`TENANT_MISMATCH`)
+          description: Insufficient scope or cross-tenant revocation rejected (`INSUFFICIENT_SCOPE`, `TENANT_MISMATCH`)
         '404':
           description: Grant not found (`GRANT_NOT_FOUND`)
         '409':
-          description: Already revoked/expired (`GRANT_ALREADY_REVOKED`, `GRANT_ALREADY_EXPIRED`) or conflicting replay (`IDEMPOTENCY_KEY_CONFLICT`)
+          description: Already revoked/expired (`GRANT_ALREADY_REVOKED`, `GRANT_ALREADY_EXPIRED`), in-flight (`IDEMPOTENCY_IN_FLIGHT`), or conflicting replay (`IDEMPOTENCY_KEY_CONFLICT`)
   /v1/grants/{grantId}/revocation-audit:
     get:
       operationId: getGrantRevocationAudit
@@ -134,8 +136,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RevocationAuditTrailResponse'
+        '401':
+          description: Missing or invalid OAuth2 Bearer JWT (`MISSING_BEARER_TOKEN`, `INVALID_TOKEN`)
         '403':
-          description: Cross-tenant audit read rejected (`TENANT_MISMATCH`)
+          description: Insufficient scope or cross-tenant audit read rejected (`INSUFFICIENT_SCOPE`, `TENANT_MISMATCH`)
         '404':
           description: Grant not found (`GRANT_NOT_FOUND`)
   /v1/sessions/authorize:

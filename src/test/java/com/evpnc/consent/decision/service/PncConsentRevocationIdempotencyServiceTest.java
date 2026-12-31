@@ -396,6 +396,15 @@ class PncConsentRevocationIdempotencyServiceTest {
                 .satisfies(ex -> assertThat(((DecisionApiException) ex).code())
                         .isEqualTo("INVALID_REVOCATION_REQUEST"));
 
+        String overlongKey = "k".repeat(129);
+        assertThatThrownBy(() -> service.revoke(
+                new PncConsentRevocationService.RevokeCommand(grantId, TENANT, overlongKey, "REASON")))
+                .isInstanceOf(DecisionApiException.class)
+                .satisfies(ex -> assertThat(((DecisionApiException) ex).code())
+                        .isEqualTo("INVALID_REVOCATION_REQUEST"));
+
+        assertThat(service.isAuditChainValid(TENANT)).isTrue();
+
         assertThatThrownBy(() -> service.getAuditTrail(" ", grantId))
                 .isInstanceOf(DecisionApiException.class)
                 .satisfies(ex -> assertThat(((DecisionApiException) ex).code())

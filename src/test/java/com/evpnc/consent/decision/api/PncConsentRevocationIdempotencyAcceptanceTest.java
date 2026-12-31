@@ -166,6 +166,20 @@ class PncConsentRevocationIdempotencyAcceptanceTest {
                 .andExpect(jsonPath("$.outcome").value("DENY"))
                 .andExpect(jsonPath("$.reasonCode").value("GRANT_REVOKED"));
 
+        mockMvc.perform(post("/v1/grants/" + grantId + "/revoke")
+                        .header("X-Tenant-Id", TENANT_A)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"reason": "NO_AUTH_TOKEN"}
+                                """))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("MISSING_BEARER_TOKEN"));
+
+        mockMvc.perform(get("/v1/grants/" + grantId + "/revocation-audit")
+                        .header("X-Tenant-Id", TENANT_A))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("MISSING_BEARER_TOKEN"));
+
         mockMvc.perform(get("/v1/grants/" + grantId + "/revocation-audit")
                         .header("Authorization", "Bearer " + bearerTenantA)
                         .header("X-Tenant-Id", TENANT_A))
@@ -255,6 +269,20 @@ class PncConsentRevocationIdempotencyAcceptanceTest {
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value("TENANT_MISMATCH"));
 
+        mockMvc.perform(post("/v1/grants/" + grantId + "/revoke")
+                        .header("X-Tenant-Id", TENANT_A)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"reason": "NO_AUTH_TOKEN"}
+                                """))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("MISSING_BEARER_TOKEN"));
+
+        mockMvc.perform(get("/v1/grants/" + grantId + "/revocation-audit")
+                        .header("X-Tenant-Id", TENANT_A))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("MISSING_BEARER_TOKEN"));
+
         mockMvc.perform(get("/v1/grants/" + grantId + "/revocation-audit")
                         .header("Authorization", "Bearer " + bearerTenantA)
                         .header("X-Tenant-Id", TENANT_A))
@@ -282,24 +310,38 @@ class PncConsentRevocationIdempotencyAcceptanceTest {
                 .doesNotContain("ubuntu-latest")
                 .doesNotContain("java-version: \"26\"");
 
+        String mergedInfraSha = "07711e3e384eb1c4659875272266735fad5d033e";
         String auditorYml = Files.readString(Path.of(".github/workflows/auditor.yml"), StandardCharsets.UTF_8);
         assertThat(auditorYml)
-                .contains("d186d8f0c64fd3395df8309cd0c882dc2bcec641")
+                .contains("ci-auditor.yml@" + mergedInfraSha)
+                .contains("auditor-ref: " + mergedInfraSha)
+                .contains("ci-approver.yml@" + mergedInfraSha)
+                .contains("approver-ref: " + mergedInfraSha)
                 .contains("runner: copur-free")
-                .contains("linux-agent-host-pilot[bot]");
+                .contains("linux-agent-host-pilot[bot]")
+                .doesNotContain("d186d8f0c64fd3395df8309cd0c882dc2bcec641");
 
         String reviewYml = Files.readString(Path.of(".github/workflows/review.yml"), StandardCharsets.UTF_8);
         assertThat(reviewYml)
-                .contains("d186d8f0c64fd3395df8309cd0c882dc2bcec641")
+                .contains("ci-reviewer.yml@" + mergedInfraSha)
+                .contains("reviewer-ref: " + mergedInfraSha)
                 .contains("runner: copur-free")
-                .contains("req-id-pattern: \"RC-[0-9]+\"");
+                .contains("req-id-pattern: \"RC-[0-9]+\"")
+                .doesNotContain("d186d8f0c64fd3395df8309cd0c882dc2bcec641");
 
         String dockerfile = Files.readString(Path.of("Dockerfile"), StandardCharsets.UTF_8);
         assertThat(dockerfile)
-                .contains("eclipse-temurin:25-jdk-alpine")
-                .contains("gcr.io/distroless/java25-debian12:nonroot")
+                .contains("FROM eclipse-temurin:25-jdk-alpine@sha256:")
+                .contains("FROM gcr.io/distroless/java25-debian13:nonroot@sha256:")
+                .contains("HealthProbe.class")
+                .contains("USER nonroot:nonroot")
                 .doesNotContain("26-jdk")
                 .doesNotContain("26-jre");
+
+        String composeYml = Files.readString(Path.of("compose.yml"), StandardCharsets.UTF_8);
+        assertThat(composeYml)
+                .contains("com.evpnc.consent.decision.HealthProbe")
+                .doesNotContain("wget -qO-");
 
         String buildGradle = Files.readString(Path.of("build.gradle"), StandardCharsets.UTF_8);
         assertThat(buildGradle)

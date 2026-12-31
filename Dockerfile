@@ -6,10 +6,11 @@ COPY config ./config
 COPY src ./src
 RUN chmod +x ./gradlew && ./gradlew bootJar --no-daemon -x check && mkdir -p /workspace/keys
 
-# gcr.io/distroless/java25-debian12:nonroot has no published tags; pinned to java25-debian13:nonroot digest
+# Distroless Java 25 non-root runtime pinned by immutable digest
 FROM gcr.io/distroless/java25-debian13:nonroot@sha256:1824306a43ade0e23658a606e8b6bd4422778a5e5d437cfc7c4035dce32396ca
 WORKDIR /app
 COPY --from=builder --chown=65532:65532 /workspace/build/libs/*.jar /app/app.jar
+COPY --from=builder --chown=65532:65532 /workspace/build/classes/java/main/com/evpnc/consent/decision/HealthProbe.class /app/health/com/evpnc/consent/decision/HealthProbe.class
 COPY --from=builder --chown=65532:65532 /workspace/keys /var/lib/evpnc/keys
 USER nonroot:nonroot
 EXPOSE 8080

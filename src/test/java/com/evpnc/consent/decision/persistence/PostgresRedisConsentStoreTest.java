@@ -348,6 +348,29 @@ class PostgresRedisConsentStoreTest {
         assertThatThrownBy(() -> failing.revokeGrantAtomic(revRec, 1L))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("Failed revoking consent grant in PostgreSQL");
+
+        // In-memory mode also enforces atomic CAS on expectedVersion and ACTIVE status.
+        PostgresRedisConsentStore memStore = new PostgresRedisConsentStore(
+                readModel, "", false, () -> {
+                    throw new SQLException("unused");
+                }, null);
+        UUID memGrantId = UUID.randomUUID();
+        GrantProjection memActive = new GrantProjection(
+                memGrantId, "tr-evpnc-emsp-01", 1L, "drv-mem", "hubject",
+                Set.of("CHARGING_AUTHORISATION"), Set.of("EMAID_CONTRACT_REF"),
+                GrantStatus.ACTIVE, safeguardId, now, now.plusSeconds(3600), null, now);
+        memStore.saveGrant(new PostgresRedisConsentStore.GrantRecord(
+                memActive, "mnd-mem", "TR*EMS*MEM*1", 1000L, "jws-mem"));
+        GrantProjection memRevoked = new GrantProjection(
+                memGrantId, "tr-evpnc-emsp-01", 2L, "drv-mem", "hubject",
+                Set.of("CHARGING_AUTHORISATION"), Set.of("EMAID_CONTRACT_REF"),
+                GrantStatus.REVOKED, safeguardId, now, now.plusSeconds(3600), now, now);
+        PostgresRedisConsentStore.GrantRecord memRevRec = new PostgresRedisConsentStore.GrantRecord(
+                memRevoked, "mnd-mem", "TR*EMS*MEM*1", 1000L, "jws-mem");
+
+        assertThat(memStore.revokeGrantAtomic(memRevRec, 99L)).isFalse();
+        assertThat(memStore.revokeGrantAtomic(memRevRec, 1L)).isTrue();
+        assertThat(memStore.revokeGrantAtomic(memRevRec, 1L)).isFalse();
     }
 
     private static Connection stubIdempotencyConn(

@@ -172,8 +172,7 @@ public class GrantAndSessionController {
         String reason = request == null ? null : request.reason();
         PncConsentRevocationService.RevocationResult result = revocationService.revoke(
                 new PncConsentRevocationService.RevokeCommand(grantId, tenantId, idempotencyKey, reason));
-        PncConsentRevocationService.AuditTrailView auditTrail =
-                revocationService.getAuditTrail(result.tenantId(), grantId);
+        boolean chainValid = revocationService.isAuditChainValid(result.tenantId());
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("grantId", result.grantId());
         body.put("tenantId", result.tenantId());
@@ -185,7 +184,7 @@ public class GrantAndSessionController {
         body.put("sequence", result.auditEntry().sequence());
         body.put("previousHash", result.auditEntry().previousHash());
         body.put("entryHash", result.auditEntry().entryHash());
-        body.put("chainValid", auditTrail.chainValid());
+        body.put("chainValid", chainValid);
         return ResponseEntity.ok(body);
     }
 

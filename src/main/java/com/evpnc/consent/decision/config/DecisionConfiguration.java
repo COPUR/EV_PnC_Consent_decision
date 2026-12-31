@@ -104,19 +104,53 @@ public class DecisionConfiguration {
 
     @Bean(destroyMethod = "close")
     public ImmutableRevocationAuditLedger immutableRevocationAuditLedger(
-            @Value("${evpnc.storage.database-url:}") String url,
-            @Value("${evpnc.storage.database-user:}") String user,
-            @Value("${evpnc.storage.database-password:}") String pass,
-            @Value("${evpnc.storage.database-required:false}") boolean required) {
-        if (url == null || url.isBlank()) {
-            if (required) {
-                throw new IllegalStateException("DATABASE_URL required");
+            @Value("${evpnc.audit.database-url:}") String auditUrl,
+            @Value("${evpnc.audit.database-user:}") String auditUser,
+            @Value("${evpnc.audit.database-password:}") String auditPass,
+            @Value("${evpnc.audit.schema-init-enabled:true}") boolean schemaInitEnabled,
+            @Value("${evpnc.storage.database-url:}") String storageUrl,
+            @Value("${evpnc.storage.database-user:}") String storageUser,
+            @Value("${evpnc.storage.database-password:}") String storagePass,
+            @Value("${evpnc.storage.database-required:false}") boolean required,
+            @Value("${evpnc.app.env-profile:local}") String envProfile) {
+        String normAuditUrl = auditUrl == null ? "" : auditUrl.trim();
+        String normAuditUser = auditUser == null ? "" : auditUser.trim();
+        String normStorageUrl = storageUrl == null ? "" : storageUrl.trim();
+        String normStorageUser = storageUser == null ? "" : storageUser.trim();
+        boolean production = "production".equalsIgnoreCase(envProfile == null ? "" : envProfile.trim());
+
+        String effectiveUrl = normAuditUrl.isEmpty() ? normStorageUrl : normAuditUrl;
+        boolean useDedicatedCredentials = !normAuditUrl.isEmpty() || !normAuditUser.isEmpty();
+        String effectiveUser = useDedicatedCredentials ? normAuditUser : normStorageUser;
+        String effectivePass = useDedicatedCredentials
+                ? (auditPass == null ? "" : auditPass)
+                : (storagePass == null ? "" : storagePass);
+
+        if (effectiveUrl.isEmpty()) {
+            if (required || production) {
+                throw new IllegalStateException("REVOCATION_AUDIT_DATABASE_URL or DATABASE_URL required");
             }
             return new ImmutableRevocationAuditLedger();
         }
-        PostgresRevocationAuditStore store = new PostgresRevocationAuditStore(url, user, pass);
-        store.initializeSchema();
+        if (production) {
+            boolean sameEndpoint = stripJdbcQuery(effectiveUrl).equalsIgnoreCase(stripJdbcQuery(normStorageUrl));
+            boolean sameRole = effectiveUser.isEmpty() || effectiveUser.equalsIgnoreCase(normStorageUser);
+            if (sameEndpoint && sameRole) {
+                throw new IllegalStateException("Dedicated append-only REVOCATION_AUDIT_DATABASE_URL or distinct "
+                        + "REVOCATION_AUDIT_DATABASE_USER is required when ENV_PROFILE=production");
+            }
+        }
+        PostgresRevocationAuditStore store = new PostgresRevocationAuditStore(
+                effectiveUrl, effectiveUser, effectivePass);
+        if (schemaInitEnabled) {
+            store.initializeSchema();
+        }
         return new ImmutableRevocationAuditLedger(store);
+    }
+
+    private static String stripJdbcQuery(String url) {
+        int queryIdx = url.indexOf('?');
+        return queryIdx >= 0 ? url.substring(0, queryIdx) : url;
     }
 
     @Bean

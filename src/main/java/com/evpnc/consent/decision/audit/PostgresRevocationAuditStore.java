@@ -9,6 +9,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -64,6 +65,12 @@ public class PostgresRevocationAuditStore implements RevocationAuditStore {
                 + "CREATE TRIGGER trg_forbid_revocation_audit_mutation "
                 + "BEFORE UPDATE OR DELETE ON public.revocation_audit_ledger "
                 + "FOR EACH ROW EXECUTE FUNCTION public.forbid_revocation_audit_mutation(); "
+                + "END IF; "
+                + "IF NOT EXISTS (SELECT 1 FROM pg_trigger "
+                + "WHERE tgname = 'trg_forbid_revocation_audit_truncate') THEN "
+                + "CREATE TRIGGER trg_forbid_revocation_audit_truncate "
+                + "BEFORE TRUNCATE ON public.revocation_audit_ledger "
+                + "FOR EACH STATEMENT EXECUTE FUNCTION public.forbid_revocation_audit_mutation(); "
                 + "END IF; END $$"
     };
 
@@ -126,7 +133,8 @@ public class PostgresRevocationAuditStore implements RevocationAuditStore {
         Objects.requireNonNull(driverRef, "driverRef must not be null");
         Objects.requireNonNull(hubId, "hubId must not be null");
         Objects.requireNonNull(reason, "reason must not be null");
-        Objects.requireNonNull(revokedAt, "revokedAt must not be null");
+        Instant effectiveRevokedAt = Objects.requireNonNull(revokedAt, "revokedAt must not be null")
+                .truncatedTo(ChronoUnit.MILLIS);
         String normalizedKey = idempotencyKey == null ? "" : idempotencyKey.trim();
 
         try (Connection conn = connectionSupplier.get()) {
@@ -156,7 +164,7 @@ public class PostgresRevocationAuditStore implements RevocationAuditStore {
                 UUID entryId = UUID.randomUUID();
                 String entryHash = ImmutableRevocationAuditLedger.computeHash(
                         entryId, nextSequence, grantId, normalizedTenant, driverRef, hubId,
-                        normalizedKey, reason, revokedAt, previousHash);
+                        normalizedKey, reason, effectiveRevokedAt, previousHash);
 
                 String insertSql = "INSERT INTO public.revocation_audit_ledger ("
                         + "entry_id, sequence_no, grant_id, tenant_id, driver_ref, hub_id, "
@@ -171,7 +179,7 @@ public class PostgresRevocationAuditStore implements RevocationAuditStore {
                     insPs.setString(6, hubId);
                     insPs.setString(7, normalizedKey);
                     insPs.setString(8, reason);
-                    insPs.setTimestamp(9, Timestamp.from(revokedAt));
+                    insPs.setTimestamp(9, Timestamp.from(effectiveRevokedAt));
                     insPs.setString(10, previousHash);
                     insPs.setString(11, entryHash);
                     insPs.executeUpdate();
@@ -179,7 +187,7 @@ public class PostgresRevocationAuditStore implements RevocationAuditStore {
                 conn.commit();
                 return new RevocationAuditEntry(
                         entryId, nextSequence, grantId, normalizedTenant, driverRef, hubId,
-                        normalizedKey, reason, revokedAt, previousHash, entryHash);
+                        normalizedKey, reason, effectiveRevokedAt, previousHash, entryHash);
             } catch (SQLException ex) {
                 rollbackQuietly(conn);
                 throw ex;
