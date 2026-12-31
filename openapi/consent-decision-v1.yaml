@@ -5,8 +5,9 @@ info:
   version: 1.0.0
   summary: Fail-closed Policy Decision Point (PDP), grant issuance, receipts, and session cap authorization.
   description: |
-    Service-scoped OpenAPI 3.1.0 contract for `EV_PnC_Consent_decision` (`CON-36`, `CON-39`),
-    supporting EV-J1..EV-J4 agent journeys with `X-Mandate-Id` propagation and `Idempotency-Key` safety.
+    Service-scoped OpenAPI 3.1.0 contract for `EV_PnC_Consent_decision` (`CON-36`, `CON-39`, `CON-88`, `CON-90`),
+    supporting EV-J1..EV-J4 agent journeys with `X-Mandate-Id` propagation, `Idempotency-Key` safety,
+    and durable append-only SHA-256 hash-chained revocation audit trails.
 servers:
   - url: https://decision.consent.evpnc.example
     description: Turkiye production PDP endpoint (OAuth2 Bearer JWT)
@@ -81,6 +82,66 @@ paths:
           description: Verified receipt envelope
         '404':
           description: Grant not found
+  /v1/grants/{grantId}/revoke:
+    post:
+      operationId: revokeDecisionGrant
+      summary: Atomically revoke a PnC consent grant with idempotent replay and immutable audit entry
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+        - name: grantId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, maxLength: 512 }
+      responses:
+        '200':
+          description: Grant revoked or idempotently replayed with hash-chained audit proof
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RevocationResponse'
+        '400':
+          description: Invalid revocation request (`INVALID_REVOCATION_REQUEST`)
+        '401':
+          description: Missing or invalid OAuth2 Bearer JWT (`MISSING_BEARER_TOKEN`, `INVALID_TOKEN`)
+        '403':
+          description: Insufficient scope or cross-tenant revocation rejected (`INSUFFICIENT_SCOPE`, `TENANT_MISMATCH`)
+        '404':
+          description: Grant not found (`GRANT_NOT_FOUND`)
+        '409':
+          description: Already revoked/expired (`GRANT_ALREADY_REVOKED`, `GRANT_ALREADY_EXPIRED`), in-flight (`IDEMPOTENCY_IN_FLIGHT`), or conflicting replay (`IDEMPOTENCY_KEY_CONFLICT`)
+  /v1/grants/{grantId}/revocation-audit:
+    get:
+      operationId: getGrantRevocationAudit
+      summary: Retrieve immutable hash-chained revocation audit entries for a grant
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - name: grantId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Verified revocation audit trail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RevocationAuditTrailResponse'
+        '401':
+          description: Missing or invalid OAuth2 Bearer JWT (`MISSING_BEARER_TOKEN`, `INVALID_TOKEN`)
+        '403':
+          description: Insufficient scope or cross-tenant audit read rejected (`INSUFFICIENT_SCOPE`, `TENANT_MISMATCH`)
+        '404':
+          description: Grant not found (`GRANT_NOT_FOUND`)
   /v1/sessions/authorize:
     post:
       operationId: authorizeConsentedSession
@@ -165,3 +226,67 @@ components:
         safeguardId: { type: string, format: uuid, nullable: true }
         evaluatedAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
+    RevocationResponse:
+      type: object
+      required:
+        - grantId
+        - tenantId
+        - status
+        - version
+        - revokedAt
+        - idempotentReplay
+        - auditEntryId
+        - sequence
+        - previousHash
+        - entryHash
+        - chainValid
+      properties:
+        grantId: { type: string, format: uuid }
+        tenantId: { type: string }
+        status: { type: string, enum: [REVOKED] }
+        version: { type: integer, format: int64 }
+        revokedAt: { type: string, format: date-time }
+        idempotentReplay: { type: boolean }
+        auditEntryId: { type: string, format: uuid }
+        sequence: { type: integer, format: int64 }
+        previousHash: { type: string }
+        entryHash: { type: string, pattern: '^[0-9a-f]{64}$' }
+        chainValid: { type: boolean }
+    RevocationAuditEntry:
+      type: object
+      required:
+        - entryId
+        - sequence
+        - grantId
+        - tenantId
+        - driverRef
+        - hubId
+        - idempotencyKey
+        - reason
+        - revokedAt
+        - previousHash
+        - entryHash
+      properties:
+        entryId: { type: string, format: uuid }
+        sequence: { type: integer, format: int64 }
+        grantId: { type: string, format: uuid }
+        tenantId: { type: string }
+        driverRef: { type: string }
+        hubId: { type: string }
+        idempotencyKey: { type: string }
+        reason: { type: string }
+        revokedAt: { type: string, format: date-time }
+        previousHash: { type: string }
+        entryHash: { type: string, pattern: '^[0-9a-f]{64}$' }
+    RevocationAuditTrailResponse:
+      type: object
+      required: [grantId, tenantId, chainValid, entryCount, entries]
+      properties:
+        grantId: { type: string, format: uuid }
+        tenantId: { type: string }
+        chainValid: { type: boolean }
+        entryCount: { type: integer }
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/RevocationAuditEntry'

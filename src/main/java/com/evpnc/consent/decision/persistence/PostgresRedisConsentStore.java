@@ -334,6 +334,101 @@ public class PostgresRedisConsentStore {
         return Optional.ofNullable(grantRecords.get(grantId));
     }
 
+    /**
+     * Resolves a grant authoritatively from PostgreSQL when configured (preventing stale local
+     * ACTIVE state across pods), falling back to the local cache when running without a database.
+     */
+    public Optional<GrantRecord> findGrantDurable(UUID grantId) {
+        if (grantId == null) {
+            return Optional.empty();
+        }
+        if (databaseUrl.isBlank()) {
+            return Optional.ofNullable(grantRecords.get(grantId));
+        }
+        String sql = "SELECT * FROM consent_grants WHERE grant_id = ?";
+        try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setObject(1, grantId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs == null || !rs.next()) {
+                    return Optional.empty();
+                }
+                GrantProjection projection = new GrantProjection(
+                        rs.getObject("grant_id", UUID.class),
+                        rs.getString("tenant_id"),
+                        rs.getLong("version"),
+                        rs.getString("driver_ref"),
+                        rs.getString("hub_id"),
+                        splitCsv(rs.getString("purposes")),
+                        splitCsv(rs.getString("data_categories")),
+                        GrantStatus.valueOf(rs.getString("status")),
+                        rs.getObject("safeguard_id", UUID.class),
+                        toInstant(rs.getTimestamp("granted_at")),
+                        toInstant(rs.getTimestamp("expires_at")),
+                        toInstant(rs.getTimestamp("revoked_at")),
+                        toInstant(rs.getTimestamp("updated_at")));
+                GrantRecord hydrated = new GrantRecord(
+                        projection,
+                        rs.getString("mandate_id"),
+                        rs.getString("emaid"),
+                        rs.getLong("spend_cap_minor"),
+                        rs.getString("receipt_jws"));
+                readModelStore.upsertGrant(projection);
+                grantRecords.put(projection.grantId(), hydrated);
+                return Optional.of(hydrated);
+            }
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed querying consent grant in PostgreSQL", ex);
+        }
+    }
+
+    /**
+     * Atomically transitions an ACTIVE grant at {@code expectedVersion} to REVOKED in PostgreSQL,
+     * returning {@code false} when a concurrent pod already revoked or modified the grant.
+     */
+    public boolean revokeGrantAtomic(GrantRecord revokedRecord, long expectedVersion) {
+        Objects.requireNonNull(revokedRecord, "revokedRecord must not be null");
+        GrantProjection incoming = Objects.requireNonNull(
+                revokedRecord.projection(), "projection must not be null");
+        if (databaseUrl.isBlank()) {
+            synchronized (grantRecords) {
+                GrantRecord existing = grantRecords.get(incoming.grantId());
+                if (existing == null
+                        || !existing.projection().tenantId().equals(incoming.tenantId())
+                        || existing.projection().status() != GrantStatus.ACTIVE
+                        || existing.projection().version() != expectedVersion) {
+                    return false;
+                }
+                saveGrant(revokedRecord);
+                return true;
+            }
+        }
+        String sql = "UPDATE consent_grants SET version = ?, status = 'REVOKED', "
+                + "revoked_at = COALESCE(revoked_at, ?), updated_at = ? "
+                + "WHERE grant_id = ? AND tenant_id = ? AND version = ? AND status = 'ACTIVE'";
+        try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setLong(1, incoming.version());
+            ps.setObject(2, java.sql.Timestamp.from(incoming.revokedAt()));
+            ps.setObject(3, java.sql.Timestamp.from(incoming.updatedAt()));
+            ps.setObject(4, incoming.grantId());
+            ps.setString(5, incoming.tenantId());
+            ps.setLong(6, expectedVersion);
+            if (ps.executeUpdate() == 0) {
+                return false;
+            }
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed revoking consent grant in PostgreSQL", ex);
+        }
+        GrantProjection storedProj = readModelStore.upsertGrant(incoming);
+        persistRedisRevocationMarker(storedProj);
+        grantRecords.put(storedProj.grantId(), new GrantRecord(
+                storedProj,
+                revokedRecord.mandateId(),
+                revokedRecord.emaid(),
+                revokedRecord.spendCapMinor(),
+                revokedRecord.receiptJws()));
+        return true;
+    }
+
     public Optional<GrantRecord> findActiveGrant(
             String tenantId,
             String driverRef,

@@ -12,7 +12,7 @@ description = 'EV PnC roaming consent policy decision point (PDP)'
 
 java {
 	toolchain {
-		languageVersion = JavaLanguageVersion.of(Math.max(25, Integer.parseInt(JavaVersion.current().majorVersion)))
+		languageVersion = JavaLanguageVersion.of(25)
 	}
 }
 

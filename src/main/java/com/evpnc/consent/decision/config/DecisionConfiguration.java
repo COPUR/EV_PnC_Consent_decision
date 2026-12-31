@@ -1,6 +1,8 @@
 package com.evpnc.consent.decision.config;
 
 import com.evpnc.consent.decision.audit.AsyncDecisionAuditSink;
+import com.evpnc.consent.decision.audit.ImmutableRevocationAuditLedger;
+import com.evpnc.consent.decision.audit.PostgresRevocationAuditStore;
 import com.evpnc.consent.decision.cache.BoundedDecisionCache;
 import com.evpnc.consent.decision.cache.RedisL2DecisionCache;
 import com.evpnc.consent.decision.kafka.ConsentEventsKafkaConsumer;
@@ -14,6 +16,7 @@ import com.evpnc.consent.decision.outbox.PostgresOutboxRepository;
 import com.evpnc.consent.decision.persistence.PostgresRedisConsentStore;
 import com.evpnc.consent.decision.projection.ConsentReadModelStore;
 import com.evpnc.consent.decision.service.ConsentDecisionService;
+import com.evpnc.consent.decision.service.PncConsentRevocationService;
 import com.evpnc.consent.decision.shared.CommandIdempotencyCache;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -97,6 +100,76 @@ public class DecisionConfiguration {
         return new OutboxRelayService(repo, publisher, clock,
                 p.isEmpty() ? List.of(OutboxRepository.PRODUCER_DECISION) : p,
                 relayEnabled, pollMs, batchSize, leaseSec, retryMs, maxRetryMs, null);
+    }
+
+    @Bean(destroyMethod = "close")
+    public ImmutableRevocationAuditLedger immutableRevocationAuditLedger(
+            @Value("${evpnc.audit.database-url:}") String auditUrl,
+            @Value("${evpnc.audit.database-user:}") String auditUser,
+            @Value("${evpnc.audit.database-password:}") String auditPass,
+            @Value("${evpnc.audit.schema-init-enabled:true}") boolean schemaInitEnabled,
+            @Value("${evpnc.storage.database-url:}") String storageUrl,
+            @Value("${evpnc.storage.database-user:}") String storageUser,
+            @Value("${evpnc.storage.database-password:}") String storagePass,
+            @Value("${evpnc.storage.database-required:false}") boolean required,
+            @Value("${evpnc.app.env-profile:local}") String envProfile) {
+        String normAuditUrl = auditUrl == null ? "" : auditUrl.trim();
+        String normAuditUser = auditUser == null ? "" : auditUser.trim();
+        String normStorageUrl = storageUrl == null ? "" : storageUrl.trim();
+        String normStorageUser = storageUser == null ? "" : storageUser.trim();
+        boolean production = "production".equalsIgnoreCase(envProfile == null ? "" : envProfile.trim());
+
+        String effectiveUrl = normAuditUrl.isEmpty() ? normStorageUrl : normAuditUrl;
+        boolean useDedicatedCredentials = !normAuditUrl.isEmpty() || !normAuditUser.isEmpty();
+        String effectiveUser = useDedicatedCredentials ? normAuditUser : normStorageUser;
+        String effectivePass = useDedicatedCredentials
+                ? (auditPass == null ? "" : auditPass)
+                : (storagePass == null ? "" : storagePass);
+
+        if (effectiveUrl.isEmpty()) {
+            if (required || production) {
+                throw new IllegalStateException("REVOCATION_AUDIT_DATABASE_URL or DATABASE_URL required");
+            }
+            return new ImmutableRevocationAuditLedger();
+        }
+        if (production) {
+            boolean sameEndpoint = stripJdbcQuery(effectiveUrl).equalsIgnoreCase(stripJdbcQuery(normStorageUrl));
+            boolean sameRole = effectiveUser.isEmpty() || effectiveUser.equalsIgnoreCase(normStorageUser);
+            if (sameEndpoint && sameRole) {
+                throw new IllegalStateException("Dedicated append-only REVOCATION_AUDIT_DATABASE_URL or distinct "
+                        + "REVOCATION_AUDIT_DATABASE_USER is required when ENV_PROFILE=production");
+            }
+        }
+        PostgresRevocationAuditStore store = new PostgresRevocationAuditStore(
+                effectiveUrl, effectiveUser, effectivePass);
+        if (schemaInitEnabled) {
+            store.initializeSchema();
+        }
+        return new ImmutableRevocationAuditLedger(store);
+    }
+
+    private static String stripJdbcQuery(String url) {
+        int queryIdx = url.indexOf('?');
+        return queryIdx >= 0 ? url.substring(0, queryIdx) : url;
+    }
+
+    @Bean
+    public PncConsentRevocationService pncConsentRevocationService(
+            PostgresRedisConsentStore consentStore,
+            ImmutableRevocationAuditLedger auditLedger,
+            Clock decisionClock,
+            @Value("${evpnc.decision.revocation.idempotency.max-entries:10000}") int maxEntries,
+            @Value("${evpnc.decision.revocation.idempotency.ttl-seconds:3600}") long ttlSeconds,
+            ObjectProvider<MeterRegistry> meterRegistryProvider,
+            ObjectProvider<ObjectMapper> mapperProvider) {
+        return new PncConsentRevocationService(
+                consentStore,
+                auditLedger,
+                decisionClock,
+                maxEntries,
+                ttlSeconds,
+                meterRegistryProvider.getIfAvailable(SimpleMeterRegistry::new),
+                mapperProvider.getIfAvailable(ObjectMapper::new));
     }
 
     @Bean
