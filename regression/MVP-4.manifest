@@ -49,6 +49,7 @@ PdpScaleSloIntegrationTest | PASS
 WalkingSkeletonAcceptanceTest | PASS
 PncConsentRevocationIdempotencyAcceptanceTest | PASS
 PncConsentRevocationIdempotencyServiceTest | PASS
+PostgresRevocationAuditStoreTest | PASS
 
 [registry-cumulative-suites]
 SmokeTest | PASS

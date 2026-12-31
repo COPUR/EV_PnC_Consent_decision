@@ -2,6 +2,7 @@ package com.evpnc.consent.decision.config;
 
 import com.evpnc.consent.decision.audit.AsyncDecisionAuditSink;
 import com.evpnc.consent.decision.audit.ImmutableRevocationAuditLedger;
+import com.evpnc.consent.decision.audit.PostgresRevocationAuditStore;
 import com.evpnc.consent.decision.cache.BoundedDecisionCache;
 import com.evpnc.consent.decision.cache.RedisL2DecisionCache;
 import com.evpnc.consent.decision.kafka.ConsentEventsKafkaConsumer;
@@ -101,9 +102,21 @@ public class DecisionConfiguration {
                 relayEnabled, pollMs, batchSize, leaseSec, retryMs, maxRetryMs, null);
     }
 
-    @Bean
-    public ImmutableRevocationAuditLedger immutableRevocationAuditLedger() {
-        return new ImmutableRevocationAuditLedger();
+    @Bean(destroyMethod = "close")
+    public ImmutableRevocationAuditLedger immutableRevocationAuditLedger(
+            @Value("${evpnc.storage.database-url:}") String url,
+            @Value("${evpnc.storage.database-user:}") String user,
+            @Value("${evpnc.storage.database-password:}") String pass,
+            @Value("${evpnc.storage.database-required:false}") boolean required) {
+        if (url == null || url.isBlank()) {
+            if (required) {
+                throw new IllegalStateException("DATABASE_URL required");
+            }
+            return new ImmutableRevocationAuditLedger();
+        }
+        PostgresRevocationAuditStore store = new PostgresRevocationAuditStore(url, user, pass);
+        store.initializeSchema();
+        return new ImmutableRevocationAuditLedger(store);
     }
 
     @Bean

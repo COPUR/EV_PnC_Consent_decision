@@ -259,6 +259,97 @@ class PostgresRedisConsentStoreTest {
                 .isInstanceOf(com.evpnc.consent.decision.api.DecisionApiException.class);
     }
 
+    @Test
+    void findGrantDurableHydratesCrossPodGrantFromPostgresAndWrapsSqlErrors() {
+        ConsentReadModelStore readModel = new ConsentReadModelStore(
+                new BoundedDecisionCache(100, Clock.systemUTC()));
+        UUID safeguardId = UUID.randomUUID();
+        UUID grantId = UUID.randomUUID();
+        Instant now = Instant.parse("2026-12-30T20:00:00Z");
+        List<String> executedSql = new ArrayList<>();
+
+        Connection conn = (Connection) Proxy.newProxyInstance(
+                PostgresRedisConsentStoreTest.class.getClassLoader(),
+                new Class<?>[] {Connection.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "prepareStatement" -> {
+                        executedSql.add(String.valueOf(args[0]));
+                        yield (PreparedStatement) Proxy.newProxyInstance(
+                                PostgresRedisConsentStoreTest.class.getClassLoader(),
+                                new Class<?>[] {PreparedStatement.class},
+                                (p, m, a) -> "executeQuery".equals(m.getName())
+                                        ? stubResultSet(false, safeguardId, grantId, now)
+                                        : defaultReturn(m.getReturnType()));
+                    }
+                    case "close" -> null;
+                    default -> defaultReturn(method.getReturnType());
+                });
+
+        PostgresRedisConsentStore store = new PostgresRedisConsentStore(
+                readModel, "jdbc:postgresql://db-host:5432/test", false, () -> conn, null);
+
+        // Cold pod with empty local cache hydrates grant durably from PostgreSQL.
+        assertThat(store.findGrant(grantId)).isEmpty();
+        assertThat(store.findGrantDurable(grantId))
+                .isPresent()
+                .get()
+                .satisfies(rec -> {
+                    assertThat(rec.projection().grantId()).isEqualTo(grantId);
+                    assertThat(rec.projection().tenantId()).isEqualTo("tr-evpnc-emsp-01");
+                    assertThat(rec.mandateId()).isEqualTo("mnd-hyd");
+                });
+        assertThat(executedSql).anyMatch(sql -> sql.contains("SELECT * FROM consent_grants WHERE grant_id = ?"));
+        assertThat(store.findGrant(grantId)).isPresent();
+        assertThat(store.findGrantDurable(null)).isEmpty();
+
+        PostgresRedisConsentStore failing = new PostgresRedisConsentStore(
+                readModel, "jdbc:postgresql://db-host:5432/test", false,
+                () -> {
+                    throw new SQLException("db lookup error");
+                }, null);
+        assertThatThrownBy(() -> failing.findGrantDurable(UUID.randomUUID()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Failed querying consent grant in PostgreSQL");
+
+        // Atomic CAS revocation returns true on 1 updated row, false on 0 (concurrent conflict), and wraps SQL errors.
+        AtomicInteger rowsUpdated = new AtomicInteger(1);
+        Connection casConn = (Connection) Proxy.newProxyInstance(
+                PostgresRedisConsentStoreTest.class.getClassLoader(),
+                new Class<?>[] {Connection.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "prepareStatement" -> {
+                        executedSql.add(String.valueOf(args[0]));
+                        yield (PreparedStatement) Proxy.newProxyInstance(
+                                PostgresRedisConsentStoreTest.class.getClassLoader(),
+                                new Class<?>[] {PreparedStatement.class},
+                                (p, m, a) -> "executeUpdate".equals(m.getName())
+                                        ? rowsUpdated.get()
+                                        : defaultReturn(m.getReturnType()));
+                    }
+                    case "close" -> null;
+                    default -> defaultReturn(method.getReturnType());
+                });
+        PostgresRedisConsentStore casStore = new PostgresRedisConsentStore(
+                readModel, "jdbc:postgresql://db-host:5432/test", false, () -> casConn, null);
+        GrantProjection revokedProj = new GrantProjection(
+                grantId, "tr-evpnc-emsp-01", 2L, "drv-hydrated", "hubject",
+                Set.of("CHARGING_AUTHORISATION"), Set.of("EMAID_CONTRACT_REF"),
+                GrantStatus.REVOKED, safeguardId, now, now.plusSeconds(3600), now, now);
+        PostgresRedisConsentStore.GrantRecord revRec = new PostgresRedisConsentStore.GrantRecord(
+                revokedProj, "mnd-hyd", "TR*EMS*C0001*1", 1000L, "jws-hyd");
+
+        assertThat(casStore.revokeGrantAtomic(revRec, 1L)).isTrue();
+        assertThat(executedSql.getLast()).contains("WHERE grant_id = ? AND tenant_id = ? AND version = ? "
+                + "AND status = 'ACTIVE'");
+
+        rowsUpdated.set(0);
+        assertThat(casStore.revokeGrantAtomic(revRec, 1L)).isFalse();
+
+        assertThatThrownBy(() -> failing.revokeGrantAtomic(revRec, 1L))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Failed revoking consent grant in PostgreSQL");
+    }
+
     private static Connection stubIdempotencyConn(
             java.util.Map<String, PostgresRedisConsentStore.StoredIdempotencyRecord> dbRows) {
         return stubConnection(new ArrayList<>(), UUID.randomUUID(), UUID.randomUUID(), Instant.now());

@@ -16,12 +16,27 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Append-only, tenant-scoped SHA-256 hash-chained audit ledger for PnC consent revocations.
  * Uses length-prefixed canonical framing so field delimiters cannot cause hash-preimage collisions.
+ * Delegates durably to a dedicated {@link RevocationAuditStore} when configured, keeping audit
+ * persistence isolated from grant writers and strictly append-only across restarts and pods.
  */
-public class ImmutableRevocationAuditLedger {
+public class ImmutableRevocationAuditLedger implements AutoCloseable {
 
     public static final String GENESIS_HASH = "GENESIS";
 
+    private final RevocationAuditStore durableStore;
     private final Map<String, List<RevocationAuditEntry>> chainsByTenant = new ConcurrentHashMap<>();
+
+    public ImmutableRevocationAuditLedger() {
+        this(null);
+    }
+
+    public ImmutableRevocationAuditLedger(RevocationAuditStore durableStore) {
+        this.durableStore = durableStore;
+    }
+
+    public boolean isDurable() {
+        return durableStore != null;
+    }
 
     public RevocationAuditEntry append(
             UUID grantId,
@@ -38,6 +53,11 @@ public class ImmutableRevocationAuditLedger {
         Objects.requireNonNull(reason, "reason must not be null");
         Objects.requireNonNull(revokedAt, "revokedAt must not be null");
         String normalizedKey = idempotencyKey == null ? "" : idempotencyKey.trim();
+
+        if (durableStore != null) {
+            return durableStore.append(
+                    grantId, normalizedTenant, driverRef, hubId, normalizedKey, reason, revokedAt);
+        }
 
         List<RevocationAuditEntry> chain = chainsByTenant.computeIfAbsent(
                 normalizedTenant, ignored -> new ArrayList<>());
@@ -67,6 +87,9 @@ public class ImmutableRevocationAuditLedger {
 
     public List<RevocationAuditEntry> entriesForTenant(String tenantId) {
         String normalizedTenant = normalizeTenant(tenantId);
+        if (durableStore != null) {
+            return durableStore.findByTenant(normalizedTenant);
+        }
         List<RevocationAuditEntry> chain = chainsByTenant.get(normalizedTenant);
         if (chain == null) {
             return List.of();
@@ -78,7 +101,11 @@ public class ImmutableRevocationAuditLedger {
 
     public List<RevocationAuditEntry> entriesForGrant(String tenantId, UUID grantId) {
         Objects.requireNonNull(grantId, "grantId must not be null");
-        List<RevocationAuditEntry> all = entriesForTenant(tenantId);
+        String normalizedTenant = normalizeTenant(tenantId);
+        if (durableStore != null) {
+            return durableStore.findByTenantAndGrant(normalizedTenant, grantId);
+        }
+        List<RevocationAuditEntry> all = entriesForTenant(normalizedTenant);
         if (all.isEmpty()) {
             return List.of();
         }
@@ -121,18 +148,28 @@ public class ImmutableRevocationAuditLedger {
         return recomputed.equals(entry.entryHash());
     }
 
+    /**
+     * Clears only volatile local test state; never deletes durable PostgreSQL audit records.
+     */
     public void clear() {
         chainsByTenant.clear();
     }
 
-    private static String normalizeTenant(String tenantId) {
+    @Override
+    public void close() {
+        if (durableStore != null) {
+            durableStore.close();
+        }
+    }
+
+    static String normalizeTenant(String tenantId) {
         if (tenantId == null || tenantId.isBlank()) {
             throw new IllegalArgumentException("tenantId must not be blank");
         }
         return tenantId.trim().toLowerCase(Locale.ROOT);
     }
 
-    private static String computeHash(
+    static String computeHash(
             UUID entryId,
             long sequence,
             UUID grantId,

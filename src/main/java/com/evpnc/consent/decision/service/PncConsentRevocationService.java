@@ -160,7 +160,7 @@ public class PncConsentRevocationService {
             String normalizedReason,
             String cacheKey,
             String fingerprint) {
-        PostgresRedisConsentStore.GrantRecord grantRecord = consentStore.findGrant(grantId)
+        PostgresRedisConsentStore.GrantRecord grantRecord = consentStore.findGrantDurable(grantId)
                 .orElseThrow(() -> reject(
                         HttpStatus.NOT_FOUND, "GRANT_NOT_FOUND", "Grant not found: " + grantId));
 
@@ -172,12 +172,13 @@ public class PncConsentRevocationService {
             throw reject(HttpStatus.CONFLICT, "GRANT_ALREADY_REVOKED",
                     "Consent grant is already revoked: " + grantId);
         }
-        if (current.status() == GrantStatus.EXPIRED) {
+        Instant revokedAt = clock.instant();
+        if (current.status() == GrantStatus.EXPIRED
+                || (current.expiresAt() != null && !current.expiresAt().isAfter(revokedAt))) {
             throw reject(HttpStatus.CONFLICT, "GRANT_ALREADY_EXPIRED",
                     "Consent grant is already expired: " + grantId);
         }
 
-        Instant revokedAt = clock.instant();
         long nextVersion = current.version() + 1L;
         GrantProjection revokedProjection = new GrantProjection(
                 current.grantId(),
@@ -194,12 +195,18 @@ public class PncConsentRevocationService {
                 revokedAt,
                 revokedAt);
 
-        consentStore.saveGrant(new PostgresRedisConsentStore.GrantRecord(
-                revokedProjection,
-                grantRecord.mandateId(),
-                grantRecord.emaid(),
-                grantRecord.spendCapMinor(),
-                grantRecord.receiptJws()));
+        boolean transitioned = consentStore.revokeGrantAtomic(
+                new PostgresRedisConsentStore.GrantRecord(
+                        revokedProjection,
+                        grantRecord.mandateId(),
+                        grantRecord.emaid(),
+                        grantRecord.spendCapMinor(),
+                        grantRecord.receiptJws()),
+                current.version());
+        if (!transitioned) {
+            throw reject(HttpStatus.CONFLICT, "GRANT_ALREADY_REVOKED",
+                    "Consent grant was concurrently revoked: " + grantId);
+        }
 
         RevocationAuditEntry entry = auditLedger.append(
                 revokedProjection.grantId(),
@@ -262,7 +269,7 @@ public class PncConsentRevocationService {
         if (grantId == null) {
             throw reject(HttpStatus.BAD_REQUEST, "INVALID_REVOCATION_REQUEST", "grantId is required");
         }
-        PostgresRedisConsentStore.GrantRecord grantRecord = consentStore.findGrant(grantId)
+        PostgresRedisConsentStore.GrantRecord grantRecord = consentStore.findGrantDurable(grantId)
                 .orElseThrow(() -> reject(
                         HttpStatus.NOT_FOUND, "GRANT_NOT_FOUND", "Grant not found: " + grantId));
         if (!normalizedTenant.equals(grantRecord.projection().tenantId())) {

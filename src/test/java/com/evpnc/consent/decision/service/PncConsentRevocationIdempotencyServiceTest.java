@@ -148,6 +148,25 @@ class PncConsentRevocationIdempotencyServiceTest {
                     assertThat(api.code()).isEqualTo("GRANT_ALREADY_EXPIRED");
                 });
 
+        // Time-expired grant whose stored status is still ACTIVE also fails closed as GRANT_ALREADY_EXPIRED.
+        UUID timeExpiredGrant = UUID.randomUUID();
+        consentStore.saveGrant(new PostgresRedisConsentStore.GrantRecord(
+                new GrantProjection(
+                        timeExpiredGrant, TENANT, 1L, "drv_time_exp", "hubject",
+                        Set.of("CHARGING_AUTHORISATION"), Set.of("EMAID_CONTRACT_REF"),
+                        GrantStatus.ACTIVE, UUID.randomUUID(), FIXED_NOW.minusSeconds(7200),
+                        FIXED_NOW, null, FIXED_NOW.minusSeconds(7200)),
+                "mnd-time-exp", "TR*EMS*EXP*01", 100000L, "jws"));
+        assertThatThrownBy(() -> service.revoke(
+                new PncConsentRevocationService.RevokeCommand(
+                        timeExpiredGrant, TENANT, "k-time-exp", "EXPIRED_BOUNDARY")))
+                .isInstanceOf(DecisionApiException.class)
+                .satisfies(ex -> {
+                    DecisionApiException api = (DecisionApiException) ex;
+                    assertThat(api.status()).isEqualTo(HttpStatus.CONFLICT);
+                    assertThat(api.code()).isEqualTo("GRANT_ALREADY_EXPIRED");
+                });
+
         PncConsentRevocationService.AuditTrailView view = service.getAuditTrail(TENANT, grant2);
         assertThat(view.chainValid()).isTrue();
         assertThat(view.entries()).hasSize(1);
@@ -285,6 +304,35 @@ class PncConsentRevocationIdempotencyServiceTest {
                 .isInstanceOf(DecisionApiException.class)
                 .satisfies(ex -> assertThat(((DecisionApiException) ex).code())
                         .isEqualTo("IDEMPOTENCY_KEY_CONFLICT"));
+
+        // Concurrent cross-pod CAS miss fails closed with 409 GRANT_ALREADY_REVOKED and zero audit append.
+        PostgresRedisConsentStore casMissStore = new PostgresRedisConsentStore(
+                readModelStore, "", "", "", false, "") {
+            @Override
+            public boolean revokeGrantAtomic(GrantRecord revokedRecord, long expectedVersion) {
+                return false;
+            }
+        };
+        UUID casGrant = UUID.randomUUID();
+        casMissStore.saveGrant(new PostgresRedisConsentStore.GrantRecord(
+                new GrantProjection(
+                        casGrant, TENANT, 1L, "drv_cas_miss", "hubject",
+                        Set.of("CHARGING_AUTHORISATION"), Set.of("EMAID_CONTRACT_REF"),
+                        GrantStatus.ACTIVE, UUID.randomUUID(), FIXED_NOW.minusSeconds(60),
+                        FIXED_NOW.plusSeconds(3600), null, FIXED_NOW),
+                "mnd-cas-01", "TR*EMS*CAS*01", 100000L, "jws"));
+        ImmutableRevocationAuditLedger casLedger = new ImmutableRevocationAuditLedger();
+        PncConsentRevocationService casService = new PncConsentRevocationService(
+                casMissStore, casLedger, fixedClock, 100, 3600L, meterRegistry, new ObjectMapper());
+        assertThatThrownBy(() -> casService.revoke(
+                new PncConsentRevocationService.RevokeCommand(casGrant, TENANT, "idem-cas-1", "CAS_CONFLICT")))
+                .isInstanceOf(DecisionApiException.class)
+                .satisfies(ex -> {
+                    DecisionApiException api = (DecisionApiException) ex;
+                    assertThat(api.status()).isEqualTo(HttpStatus.CONFLICT);
+                    assertThat(api.code()).isEqualTo("GRANT_ALREADY_REVOKED");
+                });
+        assertThat(casLedger.entriesForTenant(TENANT)).isEmpty();
     }
 
     @Test
@@ -370,7 +418,7 @@ class PncConsentRevocationIdempotencyServiceTest {
         Map<String, Object> apiManifest = new Yaml().load(
                 Files.readString(Path.of("api-manifest.yaml"), StandardCharsets.UTF_8));
         Map<String, Object> metadata = (Map<String, Object>) apiManifest.get("metadata");
-        assertThat((List<String>) metadata.get("cards")).contains("CON-88", "CON-89");
+        assertThat((List<String>) metadata.get("cards")).contains("CON-88", "CON-89", "CON-90");
 
         Map<String, Object> openApi = new Yaml().load(
                 Files.readString(Path.of("openapi/consent-decision-v1.yaml"), StandardCharsets.UTF_8));
@@ -378,12 +426,19 @@ class PncConsentRevocationIdempotencyServiceTest {
         assertThat(paths)
                 .containsKey("/v1/grants/{grantId}/revoke")
                 .containsKey("/v1/grants/{grantId}/revocation-audit");
+        Map<String, Object> components = (Map<String, Object>) openApi.get("components");
+        Map<String, Object> schemas = (Map<String, Object>) components.get("schemas");
+        assertThat(schemas)
+                .containsKey("RevocationResponse")
+                .containsKey("RevocationAuditEntry")
+                .containsKey("RevocationAuditTrailResponse");
 
         String manifest = Files.readString(Path.of("regression/MVP-4.manifest"), StandardCharsets.UTF_8);
         for (String expected : List.of(
                 "CON-88",
                 "PncConsentRevocationIdempotencyAcceptanceTest | PASS",
-                "PncConsentRevocationIdempotencyServiceTest | PASS")) {
+                "PncConsentRevocationIdempotencyServiceTest | PASS",
+                "PostgresRevocationAuditStoreTest | PASS")) {
             assertThat(manifest).contains(expected);
         }
         assertThat(manifest).doesNotContain("| FAIL").doesNotContain("| SKIP");
