@@ -7,10 +7,27 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.evpnc.consent.decision.auth.BearerJwtAuthFilter;
 import com.evpnc.consent.decision.auth.LocalOidcIssuerService;
+import com.evpnc.consent.decision.web.PublicOriginResolver;
+import com.nimbusds.jose.JOSEObjectType;
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.crypto.RSASSASigner;
+import com.nimbusds.jose.jwk.KeyUse;
+import com.nimbusds.jose.jwk.RSAKey;
+import com.nimbusds.jose.jwk.gen.RSAKeyGenerator;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
+import com.sun.net.httpserver.HttpServer;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.Date;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -18,8 +35,12 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockFilterChain;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
+import org.yaml.snakeyaml.Yaml;
 import tools.jackson.databind.ObjectMapper;
 
 /**
@@ -169,5 +190,157 @@ class PilotComprehensionApiIntegrationTest {
                         .content(objectMapper.writeValueAsString(payload)))
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.code").value("MISSING_BEARER_TOKEN"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void rc16OpenApiAndManifestsIncludePilotComprehensionContractsAndSuites() throws Exception {
+        Map<String, Object> openapi = new Yaml().load(
+                Files.readString(Path.of("openapi/consent-decision-v1.yaml"), StandardCharsets.UTF_8));
+        Map<String, Object> paths = (Map<String, Object>) openapi.get("paths");
+        assertThat(paths).containsKey("/v1/pilot/comprehension-tests");
+        assertThat(paths).containsKey("/v1/pilot/comprehension-tests/{runId}");
+        Map<String, Object> collectionPath = (Map<String, Object>) paths.get("/v1/pilot/comprehension-tests");
+        assertThat(collectionPath).containsKeys("post", "get");
+        Map<String, Object> itemPath = (Map<String, Object>) paths.get("/v1/pilot/comprehension-tests/{runId}");
+        assertThat(itemPath).containsKey("get");
+
+        Map<String, Object> apiManifest = new Yaml().load(
+                Files.readString(Path.of("api-manifest.yaml"), StandardCharsets.UTF_8));
+        Map<String, Object> metadata = (Map<String, Object>) apiManifest.get("metadata");
+        assertThat((List<String>) metadata.get("cards")).contains("CON-19", "CON-92");
+
+        String regressionManifest = Files.readString(
+                Path.of("regression/MVP-4.manifest"), StandardCharsets.UTF_8);
+        assertThat(regressionManifest).contains(
+                "CON-19 | features/backlog/con_19.feature",
+                "PilotComprehensionServiceTest | PASS",
+                "PilotComprehensionApiIntegrationTest | PASS",
+                "PostgresPilotComprehensionRepositoryTest | PASS");
+    }
+
+    @Test
+    void rc16BearerFilterUsesExactPathMatchingAndEnforcesReadWriteScopes() throws Exception {
+        RSAKey remoteKey = new RSAKeyGenerator(2048)
+                .keyID("pilot-scope-kid")
+                .keyUse(KeyUse.SIGNATURE)
+                .algorithm(JWSAlgorithm.RS256)
+                .generate();
+        byte[] jwksBytes = new com.nimbusds.jose.jwk.JWKSet(remoteKey.toPublicJWK())
+                .toString()
+                .getBytes(StandardCharsets.UTF_8);
+
+        HttpServer jwksServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        jwksServer.createContext("/jwks.json", exchange -> {
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, jwksBytes.length);
+            exchange.getResponseBody().write(jwksBytes);
+            exchange.close();
+        });
+        jwksServer.start();
+        try {
+            String jwksUrl = "http://127.0.0.1:" + jwksServer.getAddress().getPort() + "/jwks.json";
+            BearerJwtAuthFilter filter = new BearerJwtAuthFilter(
+                    localIssuerService,
+                    new PublicOriginResolver("http://localhost:18100"),
+                    objectMapper,
+                    Clock.systemUTC(),
+                    "evpnc-consent-decision",
+                    "https://issuer.local",
+                    jwksUrl);
+
+            String readOnlyToken = signScopedToken(remoteKey, "consent:receipts:read");
+            String writeOnlyToken = signScopedToken(remoteKey, "consent:grants:write");
+
+            // Exact paths enforce write for POST and read for GET
+            assertThat(invokeFilter(filter, "POST", "/v1/pilot/comprehension-tests", readOnlyToken).getStatus())
+                    .isEqualTo(403);
+            assertThat(invokeFilter(filter, "POST", "/v1/pilot/comprehension-tests", writeOnlyToken).getStatus())
+                    .isEqualTo(200);
+            assertThat(invokeFilter(filter, "GET", "/v1/pilot/comprehension-tests", writeOnlyToken).getStatus())
+                    .isEqualTo(403);
+            assertThat(invokeFilter(filter, "GET", "/v1/pilot/comprehension-tests", readOnlyToken).getStatus())
+                    .isEqualTo(200);
+            assertThat(invokeFilter(filter, "GET",
+                    "/v1/pilot/comprehension-tests/11111111-1111-1111-1111-111111111111", readOnlyToken).getStatus())
+                    .isEqualTo(200);
+
+            // Non-matching sibling or nested paths must NOT falsely inherit pilot comprehension scopes
+            String unrelatedScopeToken = signScopedToken(remoteKey, "consent:other:none");
+            assertThat(invokeFilter(filter, "POST", "/v1/pilot/comprehension-tests-other", unrelatedScopeToken)
+                    .getStatus()).isEqualTo(200);
+            assertThat(invokeFilter(filter, "POST", "/v1/other/pilot/comprehension-tests", unrelatedScopeToken)
+                    .getStatus()).isEqualTo(200);
+        } finally {
+            jwksServer.stop(0);
+        }
+    }
+
+    @Test
+    void rc16CrossTenantLookupReturnsForbiddenAndListIsIsolated() throws Exception {
+        ComprehensionTestRequest payload = PilotComprehensionServiceTest.buildCohort(
+                "cohort-tenant-a", "notice-v2026.1", 20, 86);
+        MvcResult created = mockMvc.perform(post(ENDPOINT)
+                        .header("Authorization", "Bearer " + bearerToken)
+                        .header("X-Tenant-Id", TENANT)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(payload)))
+                .andExpect(status().isCreated())
+                .andReturn();
+        @SuppressWarnings("unchecked")
+        Map<String, Object> body = objectMapper.readValue(
+                created.getResponse().getContentAsString(), Map.class);
+        String runId = String.valueOf(body.get("runId"));
+
+        String otherTenant = "tr-evpnc-emsp-02";
+        String otherToken = localIssuerService.authenticateAndIssue(
+                "operator", "local-dev-operator-pass", otherTenant, "http://localhost")
+                .orElseThrow()
+                .accessToken();
+
+        mockMvc.perform(get(ENDPOINT + "/" + runId)
+                        .header("Authorization", "Bearer " + otherToken)
+                        .header("X-Tenant-Id", otherTenant))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("TENANT_MISMATCH"));
+
+        mockMvc.perform(get(ENDPOINT)
+                        .header("Authorization", "Bearer " + otherToken)
+                        .header("X-Tenant-Id", otherTenant))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(0));
+    }
+
+    private static MockHttpServletResponse invokeFilter(
+            BearerJwtAuthFilter filter,
+            String method,
+            String path,
+            String token) throws Exception {
+        MockHttpServletRequest req = new MockHttpServletRequest(method, path);
+        req.addHeader("Authorization", "Bearer " + token);
+        req.addHeader("X-Tenant-Id", TENANT);
+        MockHttpServletResponse res = new MockHttpServletResponse();
+        filter.doFilter(req, res, new MockFilterChain());
+        return res;
+    }
+
+    private static String signScopedToken(RSAKey key, String scope) throws Exception {
+        Instant now = Instant.now();
+        SignedJWT jwt = new SignedJWT(
+                new JWSHeader.Builder(JWSAlgorithm.RS256)
+                        .keyID(key.getKeyID())
+                        .type(JOSEObjectType.JWT)
+                        .build(),
+                new JWTClaimsSet.Builder()
+                        .issuer("https://issuer.local")
+                        .subject("operator")
+                        .audience("evpnc-consent-decision")
+                        .notBeforeTime(Date.from(now.minusSeconds(10)))
+                        .expirationTime(Date.from(now.plusSeconds(300)))
+                        .claim("tenant_id", TENANT)
+                        .claim("scope", scope)
+                        .build());
+        jwt.sign(new RSASSASigner(key));
+        return jwt.serialize();
     }
 }

@@ -212,6 +212,94 @@ class PilotComprehensionServiceTest {
                 .containsExactly("c2", "c3");
     }
 
+    @Test
+    void rc16DoesNotRoundSubThresholdAccuracyUpToPass() {
+        // 4004 total answers: 3203 correct => 79.995005% (< 80.0%), must FAIL closed rather than round up to 80.0%
+        List<DriverComprehensionSubmission> submissions = new ArrayList<>(20);
+        int remainingCorrect = 3203;
+        for (int d = 0; d < 20; d++) {
+            int questionCount = (d == 19) ? 204 : 200;
+            List<DriverComprehensionAnswer> answers = new ArrayList<>(questionCount);
+            for (int q = 0; q < questionCount; q++) {
+                ComprehensionQuestionCategory cat = (q % 2 == 0)
+                        ? ComprehensionQuestionCategory.DATA_SHARED
+                        : ComprehensionQuestionCategory.RECIPIENT_PARTY;
+                boolean correct = remainingCorrect > 0;
+                if (correct) {
+                    remainingCorrect--;
+                }
+                answers.add(new DriverComprehensionAnswer("q" + q, cat, correct));
+            }
+            submissions.add(new DriverComprehensionSubmission(
+                    String.format("drv_precision_%03d", d), answers));
+        }
+
+        ComprehensionTestResult result = service.recordResult(
+                TENANT, new ComprehensionTestRequest("cohort-sub-threshold", "v1.0", submissions));
+
+        assertThat(result.gateStatus()).isEqualTo(ComprehensionGateStatus.FAILED);
+        assertThat(result.accuracyPercent()).isLessThan(80.0);
+    }
+
+    @Test
+    void rc16RejectsPiiLikeDriverRefAndMissingPerDriverRequiredCategory() {
+        List<DriverComprehensionSubmission> emailCohort = new ArrayList<>(20);
+        for (int i = 0; i < 20; i++) {
+            String driverRef = (i == 0) ? "driver@example.com" : String.format("drv_pii_%03d", i);
+            emailCohort.add(new DriverComprehensionSubmission(driverRef, List.of(
+                    new DriverComprehensionAnswer("q1", ComprehensionQuestionCategory.DATA_SHARED, true),
+                    new DriverComprehensionAnswer("q2", ComprehensionQuestionCategory.RECIPIENT_PARTY, true))));
+        }
+        assertThatThrownBy(() -> service.recordResult(
+                TENANT, new ComprehensionTestRequest("cohort-email-pii", "v1.0", emailCohort)))
+                .isInstanceOf(DecisionApiException.class)
+                .satisfies(ex -> {
+                    DecisionApiException apiEx = (DecisionApiException) ex;
+                    assertThat(apiEx.status()).isEqualTo(HttpStatus.BAD_REQUEST);
+                    assertThat(apiEx.code()).isEqualTo("INVALID_DRIVER_SUBMISSION");
+                    assertThat(apiEx.getMessage()).doesNotContain("driver@example.com");
+                });
+
+        String elevenDigitNationalId = "9".repeat(11);
+        List<DriverComprehensionSubmission> numericIdCohort = new ArrayList<>(20);
+        for (int i = 0; i < 20; i++) {
+            String driverRef = (i == 0) ? elevenDigitNationalId : String.format("drv_num_%03d", i);
+            numericIdCohort.add(new DriverComprehensionSubmission(driverRef, List.of(
+                    new DriverComprehensionAnswer("q1", ComprehensionQuestionCategory.DATA_SHARED, true),
+                    new DriverComprehensionAnswer("q2", ComprehensionQuestionCategory.RECIPIENT_PARTY, true))));
+        }
+        assertThatThrownBy(() -> service.recordResult(
+                TENANT, new ComprehensionTestRequest("cohort-numeric-pii", "v1.0", numericIdCohort)))
+                .isInstanceOf(DecisionApiException.class)
+                .satisfies(ex -> {
+                    DecisionApiException apiEx = (DecisionApiException) ex;
+                    assertThat(apiEx.status()).isEqualTo(HttpStatus.BAD_REQUEST);
+                    assertThat(apiEx.code()).isEqualTo("INVALID_DRIVER_SUBMISSION");
+                    assertThat(apiEx.getMessage()).doesNotContain(elevenDigitNationalId);
+                });
+
+        List<DriverComprehensionSubmission> partialCategoryCohort = new ArrayList<>(20);
+        for (int i = 0; i < 20; i++) {
+            List<DriverComprehensionAnswer> answers = (i == 19)
+                    ? List.of(new DriverComprehensionAnswer("q1", ComprehensionQuestionCategory.DATA_SHARED, true))
+                    : List.of(
+                            new DriverComprehensionAnswer("q1", ComprehensionQuestionCategory.DATA_SHARED, true),
+                            new DriverComprehensionAnswer("q2", ComprehensionQuestionCategory.RECIPIENT_PARTY, true));
+            partialCategoryCohort.add(new DriverComprehensionSubmission(
+                    String.format("drv_cat_%03d", i), answers));
+        }
+        assertThatThrownBy(() -> service.recordResult(
+                TENANT, new ComprehensionTestRequest("cohort-partial-cat", "v1.0", partialCategoryCohort)))
+                .isInstanceOf(DecisionApiException.class)
+                .satisfies(ex -> {
+                    DecisionApiException apiEx = (DecisionApiException) ex;
+                    assertThat(apiEx.status()).isEqualTo(HttpStatus.BAD_REQUEST);
+                    assertThat(apiEx.code()).isEqualTo("MISSING_REQUIRED_CATEGORIES");
+                });
+
+        assertThat(service.listResults(TENANT)).isEmpty();
+    }
+
     static ComprehensionTestRequest buildCohort(
             String cohortId,
             String noticeVersion,
