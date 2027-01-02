@@ -75,6 +75,11 @@ public class MockMobilityConsentService {
 
     private static final String REQUEST_URI_PREFIX = "urn:ietf:params:oauth:request_uri:";
     private static final long MAX_CLOCK_SKEW_SECONDS = 30L;
+    private static final int MAX_ID_LENGTH = 128;
+    private static final int MAX_STATE_LENGTH = 256;
+    private static final int MAX_REASON_LENGTH = 512;
+    private static final int MAX_REDIRECT_URI_LENGTH = 2048;
+    private static final int MAX_TCP_PORT = 65535;
     private static final Pattern MTLS_THUMBPRINT_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{16,128}$");
     private static final Pattern PKCE_CHALLENGE_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{43}$");
     private static final Pattern PKCE_VERIFIER_PATTERN = Pattern.compile("^[A-Za-z0-9._~-]{43,128}$");
@@ -148,7 +153,8 @@ public class MockMobilityConsentService {
             throw new MockMobilityConsentException(
                     HttpStatus.BAD_REQUEST, "INVALID_REQUEST", "PAR payload is required");
         }
-        String clientId = requireNonBlank(cmd.clientId(), "INVALID_CLIENT", "client_id is required");
+        String clientId = requireBoundedNoControl(
+                cmd.clientId(), MAX_ID_LENGTH, "INVALID_CLIENT", "client_id is required");
         String redirectUri = validateRedirectUri(cmd.redirectUri());
         Set<String> scopes = validateScopes(cmd.scope());
         String codeChallenge = validateCodeChallenge(cmd.codeChallenge());
@@ -159,8 +165,10 @@ public class MockMobilityConsentService {
                     "FAPI 2.0 requires code_challenge_method=S256");
         }
         String driverRef = validateDriverRef(cmd.driverRef());
-        String hubId = requireNonBlank(cmd.hubId(), "INVALID_HUB", "hub_id is required");
-        String normalizedState = cmd.state() == null ? "" : cmd.state().trim();
+        String hubId = requireBoundedNoControl(
+                cmd.hubId(), MAX_ID_LENGTH, "INVALID_HUB", "hub_id is required");
+        String normalizedState = normalizeOptionalBounded(
+                cmd.state(), MAX_STATE_LENGTH, "INVALID_REQUEST", "state exceeds max length or has control chars");
         String normalizedScope = String.join(" ", scopes);
         String fp = fingerprint(
                 clientId, redirectUri, normalizedScope, codeChallenge,
@@ -195,7 +203,7 @@ public class MockMobilityConsentService {
         ParResult result = new ParResult(requestUri, parTtlSeconds);
         storeIdempotent(
                 parIdempotency, maxParEntries, normalizedIdem, fp, result,
-                now.plusSeconds(idempotencyTtlSeconds), now);
+                expiresAt, now);
         return result;
     }
 
@@ -215,11 +223,15 @@ public class MockMobilityConsentService {
             throw new MockMobilityConsentException(
                     HttpStatus.BAD_REQUEST, "UNSUPPORTED_GRANT_TYPE", "Unsupported FAPI 2.0 grant_type");
         }
-        String requestUri = requireNonBlank(cmd.requestUri(), "INVALID_GRANT", "request_uri is required");
-        String clientId = requireNonBlank(cmd.clientId(), "INVALID_CLIENT", "client_id is required");
+        String requestUri = requireBoundedNoControl(
+                cmd.requestUri(), MAX_STATE_LENGTH, "INVALID_GRANT", "request_uri is required");
+        String clientId = requireBoundedNoControl(
+                cmd.clientId(), MAX_ID_LENGTH, "INVALID_CLIENT", "client_id is required");
         String codeVerifier = validateCodeVerifier(cmd.codeVerifier());
+        String issuer = requireBoundedNoControl(
+                issuerUrl, MAX_REDIRECT_URI_LENGTH, "INVALID_ISSUER", "issuerUrl is required");
 
-        String fp = fingerprint(cmd.grantType(), requestUri, clientId, codeVerifier, thumbprint);
+        String fp = fingerprint(cmd.grantType(), requestUri, clientId, codeVerifier, thumbprint, issuer);
         Instant now = clock.instant();
         String normalizedIdem = normalizeKey(idempotencyKey);
         TokenAssertionResult replayed = lookupIdempotent(
@@ -261,7 +273,6 @@ public class MockMobilityConsentService {
         }
 
         parStore.put(requestUri, entry.markConsumed());
-        String issuer = requireNonBlank(issuerUrl, "INVALID_ISSUER", "issuerUrl is required");
         Instant exp = now.plusSeconds(assertionTtlSeconds);
 
         String accessToken = signFapi2Jwt("at+jwt", issuer, entry, now, exp);
@@ -277,7 +288,7 @@ public class MockMobilityConsentService {
 
         storeIdempotent(
                 tokenIdempotency, maxParEntries, normalizedIdem, fp, result,
-                now.plusSeconds(idempotencyTtlSeconds), now);
+                exp, now);
         return result;
     }
 
@@ -301,6 +312,12 @@ public class MockMobilityConsentService {
                 return false;
             }
             JWTClaimsSet claims = jwt.getJWTClaimsSet();
+            if (claims.getIssuer() == null || claims.getIssuer().isBlank()
+                    || claims.getSubject() == null || claims.getSubject().isBlank()
+                    || claims.getJWTID() == null || claims.getJWTID().isBlank()
+                    || !CONSENT_VERSION.equals(claims.getStringClaim("consent_version"))) {
+                return false;
+            }
             Instant now = clock.instant();
             Date exp = claims.getExpirationTime();
             if (exp == null || exp.toInstant().plusSeconds(MAX_CLOCK_SKEW_SECONDS).isBefore(now)) {
@@ -336,12 +353,23 @@ public class MockMobilityConsentService {
                 return false;
             }
             JWTClaimsSet claims = jwt.getJWTClaimsSet();
-            if (claims.getIssuer() == null || claims.getJWTID() == null || claims.getIssueTime() == null) {
+            Date iat = claims.getIssueTime();
+            if (claims.getIssuer() == null || claims.getJWTID() == null || iat == null
+                    || claims.getExpirationTime() != null) {
+                return false;
+            }
+            Instant now = clock.instant();
+            if (iat.toInstant().minusSeconds(MAX_CLOCK_SKEW_SECONDS).isAfter(now)) {
                 return false;
             }
             Object eventsClaim = claims.getClaim("events");
             if (!(eventsClaim instanceof Map<?, ?> eventsMap) || eventsMap.isEmpty()) {
                 return false;
+            }
+            for (Object key : eventsMap.keySet()) {
+                if (!(key instanceof String eventType) || !SUPPORTED_SSF_EVENTS.contains(eventType)) {
+                    return false;
+                }
             }
             return matchesCnfThumbprint(claims, expectedThumbprint);
         } catch (ParseException | JOSEException ex) {
@@ -366,11 +394,17 @@ public class MockMobilityConsentService {
                     HttpStatus.BAD_REQUEST, "UNSUPPORTED_SSF_EVENT", "Unsupported SSF event_type");
         }
         String driverRef = validateDriverRef(cmd.driverRef());
-        String hubId = requireNonBlank(cmd.hubId(), "INVALID_HUB", "hub_id is required");
-        String consentId = requireNonBlank(cmd.consentId(), "INVALID_CONSENT_ID", "consent_id is required");
-        String reason = cmd.reason() == null ? "" : cmd.reason().trim();
+        String hubId = requireBoundedNoControl(
+                cmd.hubId(), MAX_ID_LENGTH, "INVALID_HUB", "hub_id is required");
+        String consentId = requireBoundedNoControl(
+                cmd.consentId(), MAX_ID_LENGTH, "INVALID_CONSENT_ID", "consent_id is required");
+        String reason = normalizeOptionalBounded(
+                cmd.reason(), MAX_REASON_LENGTH, "INVALID_SSF_EVENT",
+                "reason exceeds max length or contains control characters");
+        String issuer = requireBoundedNoControl(
+                issuerUrl, MAX_REDIRECT_URI_LENGTH, "INVALID_ISSUER", "issuerUrl is required");
 
-        String fp = fingerprint(eventType, driverRef, hubId, consentId, reason, thumbprint);
+        String fp = fingerprint(eventType, driverRef, hubId, consentId, reason, thumbprint, issuer);
         Instant now = clock.instant();
         String normalizedIdem = normalizeKey(idempotencyKey);
         SsfEventRecord replayed = lookupIdempotent(
@@ -381,7 +415,6 @@ public class MockMobilityConsentService {
         }
 
         String eventId = UUID.randomUUID().toString();
-        String issuer = requireNonBlank(issuerUrl, "INVALID_ISSUER", "issuerUrl is required");
 
         Map<String, Object> eventDetails = new LinkedHashMap<>();
         eventDetails.put("subject", Map.of("format", "opaque", "id", driverRef));
@@ -485,15 +518,18 @@ public class MockMobilityConsentService {
     }
 
     private static boolean matchesCnfThumbprint(JWTClaimsSet claims, String expectedThumbprint) {
-        if (expectedThumbprint == null || expectedThumbprint.isBlank()) {
-            return true;
-        }
         Object cnfObj = claims.getClaim("cnf");
         if (!(cnfObj instanceof Map<?, ?> cnfMap)) {
             return false;
         }
         Object x5t = cnfMap.get("x5t#S256");
-        return x5t instanceof String actual && constantTimeEquals(expectedThumbprint, actual);
+        if (!(x5t instanceof String actual) || actual.isBlank()) {
+            return false;
+        }
+        if (expectedThumbprint == null || expectedThumbprint.isBlank()) {
+            return true;
+        }
+        return constantTimeEquals(expectedThumbprint.trim(), actual);
     }
 
     private static String requireThumbprint(String thumbprint) {
@@ -555,8 +591,39 @@ public class MockMobilityConsentService {
         return value.trim();
     }
 
+    private static String requireBoundedNoControl(String value, int maxLength, String code, String message) {
+        String trimmed = requireNonBlank(value, code, message);
+        if (trimmed.length() > maxLength || hasControlChars(trimmed)) {
+            throw new MockMobilityConsentException(
+                    HttpStatus.BAD_REQUEST, code, message + " (bounded ASCII without control characters)");
+        }
+        return trimmed;
+    }
+
+    private static String normalizeOptionalBounded(String value, int maxLength, String code, String message) {
+        if (value == null) {
+            return "";
+        }
+        String trimmed = value.trim();
+        if (trimmed.length() > maxLength || hasControlChars(trimmed)) {
+            throw new MockMobilityConsentException(HttpStatus.BAD_REQUEST, code, message);
+        }
+        return trimmed;
+    }
+
+    private static boolean hasControlChars(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if (ch < 0x20 || ch == 0x7F) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static String validateRedirectUri(String redirectUri) {
-        String trimmed = requireNonBlank(redirectUri, "INVALID_REDIRECT_URI", "redirect_uri is required");
+        String trimmed = requireBoundedNoControl(
+                redirectUri, MAX_REDIRECT_URI_LENGTH, "INVALID_REDIRECT_URI", "redirect_uri is required");
         if (trimmed.contains("\\")) {
             throw new MockMobilityConsentException(
                     HttpStatus.BAD_REQUEST, "INVALID_REDIRECT_URI", "Malformed redirect_uri");
@@ -566,12 +633,13 @@ public class MockMobilityConsentService {
             String scheme = parsed.getScheme() == null ? "" : parsed.getScheme().toLowerCase(Locale.ROOT);
             String host = parsed.getHost();
             if (host == null || host.isBlank()
+                    || parsed.getPort() > MAX_TCP_PORT
                     || parsed.getRawFragment() != null
                     || parsed.getRawUserInfo() != null) {
                 throw new MockMobilityConsentException(
                         HttpStatus.BAD_REQUEST,
                         "INVALID_REDIRECT_URI",
-                        "FAPI 2.0 redirect_uri must include a host and omit fragments or userinfo");
+                        "FAPI 2.0 redirect_uri must include a host, valid port, and omit fragments or userinfo");
             }
             if ("https".equals(scheme) || ("http".equals(scheme) && PublicOriginResolver.isLoopbackOrigin(trimmed))) {
                 return trimmed;
@@ -678,7 +746,17 @@ public class MockMobilityConsentService {
     }
 
     private static String normalizeKey(String key) {
-        return (key == null || key.isBlank()) ? null : key.trim();
+        if (key == null || key.isBlank()) {
+            return null;
+        }
+        String trimmed = key.trim();
+        if (trimmed.length() > MAX_ID_LENGTH || hasControlChars(trimmed)) {
+            throw new MockMobilityConsentException(
+                    HttpStatus.BAD_REQUEST,
+                    "INVALID_IDEMPOTENCY_KEY",
+                    "Idempotency-Key must be at most 128 characters without control characters");
+        }
+        return trimmed;
     }
 
     private static String sha256Base64Url(String input) {

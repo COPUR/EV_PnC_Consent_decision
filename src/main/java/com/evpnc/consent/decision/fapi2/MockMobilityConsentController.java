@@ -1,5 +1,6 @@
 package com.evpnc.consent.decision.fapi2;
 
+import com.evpnc.consent.decision.api.DecisionController;
 import com.evpnc.consent.decision.web.PublicOriginResolver;
 import jakarta.servlet.http.HttpServletRequest;
 import java.net.URI;
@@ -85,6 +86,7 @@ public class MockMobilityConsentController {
         metadata.put("issuer", issuer);
         metadata.put("jwks_uri", originResolver.publicUrl(request, "/fapi2/jwks.json"));
         metadata.put("events_endpoint", originResolver.publicUrl(request, "/fapi2/ssf/events"));
+        // 12f-allow: RFC 8935 SSF poll delivery method identifier URI
         metadata.put("delivery_methods_supported", List.of(
                 "https://schemas.openid.net/secevent/risc/delivery-method/poll"));
         metadata.put("events_supported", MockMobilityConsentService.SUPPORTED_SSF_EVENTS.stream().sorted().toList());
@@ -106,6 +108,7 @@ public class MockMobilityConsentController {
             @RequestBody(required = false) Map<String, Object> body,
             @RequestHeader(name = HEADER_MTLS_THUMBPRINT, required = false) String certThumbprint,
             @RequestHeader(name = HEADER_IDEMPOTENCY_KEY, required = false) String idempotencyKey) {
+        requireServiceEnabled();
         MockMobilityConsentService.ParCommand cmd = body == null ? null : new MockMobilityConsentService.ParCommand(
                 asString(body, "client_id"),
                 asString(body, "redirect_uri"),
@@ -115,6 +118,31 @@ public class MockMobilityConsentController {
                 asString(body, "driver_ref"),
                 asString(body, "hub_id"),
                 asString(body, "state"));
+        return createParResponse(cmd, certThumbprint, idempotencyKey);
+    }
+
+    @PostMapping(value = "/fapi2/par", consumes = MediaType.APPLICATION_FORM_URLENCODED_VALUE)
+    public ResponseEntity<Map<String, Object>> pushedAuthorizationRequestForm(
+            @RequestParam(name = "client_id", required = false) String clientId,
+            @RequestParam(name = "redirect_uri", required = false) String redirectUri,
+            @RequestParam(name = "scope", required = false) String scope,
+            @RequestParam(name = "code_challenge", required = false) String codeChallenge,
+            @RequestParam(name = "code_challenge_method", required = false) String codeChallengeMethod,
+            @RequestParam(name = "driver_ref", required = false) String driverRef,
+            @RequestParam(name = "hub_id", required = false) String hubId,
+            @RequestParam(name = "state", required = false) String state,
+            @RequestHeader(name = HEADER_MTLS_THUMBPRINT, required = false) String certThumbprint,
+            @RequestHeader(name = HEADER_IDEMPOTENCY_KEY, required = false) String idempotencyKey) {
+        requireServiceEnabled();
+        MockMobilityConsentService.ParCommand cmd = new MockMobilityConsentService.ParCommand(
+                clientId, redirectUri, scope, codeChallenge, codeChallengeMethod, driverRef, hubId, state);
+        return createParResponse(cmd, certThumbprint, idempotencyKey);
+    }
+
+    private ResponseEntity<Map<String, Object>> createParResponse(
+            MockMobilityConsentService.ParCommand cmd,
+            String certThumbprint,
+            String idempotencyKey) {
         MockMobilityConsentService.ParResult result =
                 service.createPushedAuthorizationRequest(cmd, certThumbprint, idempotencyKey);
         Map<String, Object> payload = new LinkedHashMap<>();
@@ -131,6 +159,7 @@ public class MockMobilityConsentController {
             @RequestHeader(name = HEADER_MTLS_THUMBPRINT, required = false) String certThumbprint,
             @RequestHeader(name = HEADER_IDEMPOTENCY_KEY, required = false) String idempotencyKey,
             HttpServletRequest request) {
+        requireServiceEnabled();
         MockMobilityConsentService.TokenCommand cmd = body == null
                 ? null
                 : new MockMobilityConsentService.TokenCommand(
@@ -138,6 +167,29 @@ public class MockMobilityConsentController {
                         asString(body, "request_uri"),
                         asString(body, "client_id"),
                         asString(body, "code_verifier"));
+        return issueTokenResponse(cmd, certThumbprint, idempotencyKey, request);
+    }
+
+    @PostMapping(value = "/fapi2/token", consumes = MediaType.APPLICATION_FORM_URLENCODED_VALUE)
+    public ResponseEntity<Map<String, Object>> issueTokenAndAssertionForm(
+            @RequestParam(name = "grant_type", required = false) String grantType,
+            @RequestParam(name = "request_uri", required = false) String requestUri,
+            @RequestParam(name = "client_id", required = false) String clientId,
+            @RequestParam(name = "code_verifier", required = false) String codeVerifier,
+            @RequestHeader(name = HEADER_MTLS_THUMBPRINT, required = false) String certThumbprint,
+            @RequestHeader(name = HEADER_IDEMPOTENCY_KEY, required = false) String idempotencyKey,
+            HttpServletRequest request) {
+        requireServiceEnabled();
+        MockMobilityConsentService.TokenCommand cmd = new MockMobilityConsentService.TokenCommand(
+                grantType, requestUri, clientId, codeVerifier);
+        return issueTokenResponse(cmd, certThumbprint, idempotencyKey, request);
+    }
+
+    private ResponseEntity<Map<String, Object>> issueTokenResponse(
+            MockMobilityConsentService.TokenCommand cmd,
+            String certThumbprint,
+            String idempotencyKey,
+            HttpServletRequest request) {
         String issuer = originResolver.resolveOrigin(request);
         MockMobilityConsentService.TokenAssertionResult result =
                 service.exchangeParForAssertion(cmd, certThumbprint, issuer, idempotencyKey);
@@ -160,6 +212,7 @@ public class MockMobilityConsentController {
             @RequestHeader(name = HEADER_MTLS_THUMBPRINT, required = false) String certThumbprint,
             @RequestHeader(name = HEADER_IDEMPOTENCY_KEY, required = false) String idempotencyKey,
             HttpServletRequest request) {
+        requireServiceEnabled();
         MockMobilityConsentService.SsfEventCommand cmd = body == null
                 ? null
                 : new MockMobilityConsentService.SsfEventCommand(
@@ -204,10 +257,21 @@ public class MockMobilityConsentController {
         problem.setInstance(URI.create(request.getRequestURI()));
         problem.setProperty("code", ex.code());
         problem.setProperty("timestamp", clock.instant().toString());
+        String correlation = request.getHeader(DecisionController.HEADER_CORRELATION_ID);
+        if (correlation != null && !correlation.isBlank()) {
+            problem.setProperty("correlationId", correlation.trim());
+        }
         return ResponseEntity.status(ex.status())
                 .header(HttpHeaders.CACHE_CONTROL, "no-store")
                 .contentType(MediaType.APPLICATION_PROBLEM_JSON)
                 .body(problem);
+    }
+
+    private void requireServiceEnabled() {
+        if (!service.isEnabled()) {
+            throw new MockMobilityConsentException(
+                    HttpStatus.NOT_FOUND, "MOCK_SERVICE_DISABLED", "Mock Mobility Consent Service is disabled");
+        }
     }
 
     private static Map<String, Object> toEventMap(MockMobilityConsentService.SsfEventRecord record) {

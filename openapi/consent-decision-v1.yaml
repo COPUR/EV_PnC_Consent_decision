@@ -119,6 +119,10 @@ paths:
       responses:
         '200':
           description: FAPI 2.0 authorization server discovery metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Fapi2DiscoveryMetadata'
         '404':
           description: Mock Mobility Consent Service disabled
   /.well-known/ssf-configuration:
@@ -129,6 +133,10 @@ paths:
       responses:
         '200':
           description: SSF configuration metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SsfDiscoveryMetadata'
         '404':
           description: Mock Mobility Consent Service disabled
   /fapi2/jwks.json:
@@ -139,6 +147,10 @@ paths:
       responses:
         '200':
           description: Public JWK Set (EC P-256 / ES256)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JwksDocument'
         '404':
           description: Mock Mobility Consent Service disabled
   /fapi2/par:
@@ -154,6 +166,9 @@ paths:
         required: true
         content:
           application/json:
+            schema:
+              $ref: '#/components/schemas/Fapi2ParRequest'
+          application/x-www-form-urlencoded:
             schema:
               $ref: '#/components/schemas/Fapi2ParRequest'
       responses:
@@ -184,6 +199,9 @@ paths:
         required: true
         content:
           application/json:
+            schema:
+              $ref: '#/components/schemas/Fapi2TokenRequest'
+          application/x-www-form-urlencoded:
             schema:
               $ref: '#/components/schemas/Fapi2TokenRequest'
       responses:
@@ -247,6 +265,10 @@ paths:
       responses:
         '200':
           description: List of recorded SSF Security Event Tokens
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SsfEventListResponse'
         '404':
           description: Mock Mobility Consent Service disabled
 components:
@@ -384,3 +406,79 @@ components:
         consent_id: { type: string }
         issued_at: { type: string, format: date-time }
         set_jwt: { type: string }
+    SsfEventListResponse:
+      type: object
+      required: [events]
+      properties:
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/SsfEventRecord'
+    Fapi2DiscoveryMetadata:
+      type: object
+      required:
+        - issuer
+        - jwks_uri
+        - pushed_authorization_request_endpoint
+        - token_endpoint
+        - require_pushed_authorization_requests
+        - tls_client_certificate_bound_access_tokens
+        - grant_types_supported
+        - token_endpoint_auth_methods_supported
+        - code_challenge_methods_supported
+        - id_token_signing_alg_values_supported
+        - scopes_supported
+        - consent_version
+      properties:
+        issuer: { type: string, format: uri }
+        jwks_uri: { type: string, format: uri }
+        pushed_authorization_request_endpoint: { type: string, format: uri }
+        token_endpoint: { type: string, format: uri }
+        require_pushed_authorization_requests: { type: boolean }
+        tls_client_certificate_bound_access_tokens: { type: boolean }
+        grant_types_supported:
+          type: array
+          items: { type: string }
+        token_endpoint_auth_methods_supported:
+          type: array
+          items: { type: string }
+        code_challenge_methods_supported:
+          type: array
+          items: { type: string }
+        id_token_signing_alg_values_supported:
+          type: array
+          items: { type: string }
+        scopes_supported:
+          type: array
+          items: { type: string }
+        consent_version: { type: string }
+    SsfDiscoveryMetadata:
+      type: object
+      required: [issuer, jwks_uri, events_endpoint, delivery_methods_supported, events_supported]
+      properties:
+        issuer: { type: string, format: uri }
+        jwks_uri: { type: string, format: uri }
+        events_endpoint: { type: string, format: uri }
+        delivery_methods_supported:
+          type: array
+          items: { type: string, format: uri }
+        events_supported:
+          type: array
+          items: { type: string, format: uri }
+    JwksDocument:
+      type: object
+      required: [keys]
+      properties:
+        keys:
+          type: array
+          items:
+            type: object
+            required: [kty, crv, kid, alg, use, x, y]
+            properties:
+              kty: { type: string, enum: [EC] }
+              crv: { type: string, enum: [P-256] }
+              kid: { type: string }
+              alg: { type: string, enum: [ES256] }
+              use: { type: string, enum: [sig] }
+              x: { type: string }
+              y: { type: string }
