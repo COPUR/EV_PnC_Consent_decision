@@ -231,7 +231,88 @@ class RedisL2DecisionCacheTest {
         assertThat(disabled.get(TENANT, DRIVER, HUB, PURPOSE, CATEGORIES)).isEmpty();
         disabled.put(allow);
         disabled.invalidateGrant(grantId);
+        disabled.invalidateDriverHub(TENANT, DRIVER, HUB);
+        disabled.invalidateDriverPurposes(TENANT, DRIVER, List.of(PURPOSE));
+        disabled.invalidateDriver(TENANT, DRIVER);
+        disabled.invalidateHub(TENANT, HUB);
+        disabled.clear();
         disabled.close();
+
+        // Corrupted JSON, non-ALLOW, expired L2 entries, blank/DRIVER/GRANT Pub/Sub, and null/empty guards.
+        InMemoryRedisBackend edgeBackend = new InMemoryRedisBackend(() -> clock.instant());
+        BoundedDecisionCache edgeL1 = new BoundedDecisionCache(10, clock);
+        RedisL2DecisionCache edgeL2 = new RedisL2DecisionCache(
+                edgeL1, om, " ", 900, " ", edgeBackend, clock, true);
+        edgeL1.attachL2(edgeL2);
+        edgeL1.put(allow);
+        String storedKey = edgeBackend.storedKeys().stream()
+                .filter(k -> k.startsWith("con:pdp:l2:v1:"))
+                .findFirst()
+                .orElseThrow();
+
+        edgeBackend.setex(storedKey, 60L, "{corrupt-json");
+        assertThat(edgeL2.get(TENANT, DRIVER, HUB, PURPOSE, CATEGORIES)).isEmpty();
+        assertThat(edgeL2.errorCount()).isGreaterThanOrEqualTo(1L);
+
+        DecisionResponse denyEntry = new DecisionResponse(
+                UUID.randomUUID(), TENANT, "", HUB, PURPOSE, CATEGORIES,
+                DecisionOutcome.DENY, DecisionReasonCode.GRANT_REVOKED, "revoked", 0, true, false,
+                NOW, NOW.plusSeconds(60), grantId, safeguardId, "v1.0.0", "c");
+        edgeBackend.setex(storedKey, 60L, "{\"response\":" + om.writeValueAsString(denyEntry) + "}");
+        assertThat(edgeL2.get(TENANT, DRIVER, HUB, PURPOSE, CATEGORIES)).isEmpty();
+
+        DecisionResponse expiredEntry = allowResponse(grantId, safeguardId, 60, NOW.minusSeconds(5));
+        edgeBackend.setex(storedKey, 60L, "{\"response\":" + om.writeValueAsString(expiredEntry) + "}");
+        assertThat(edgeL2.get(TENANT, DRIVER, HUB, PURPOSE, CATEGORIES)).isEmpty();
+
+        edgeL2.onInvalidationMessage(null);
+        edgeL2.onInvalidationMessage(" ");
+        edgeL2.onInvalidationMessage("{\"originNodeId\":\"other\"}");
+        edgeL2.onInvalidationMessage("{\"originNodeId\":\"other\",\"scope\":\"DRIVER\","
+                + "\"tenantId\":\"" + TENANT + "\",\"driverHash\":\"abc\"}");
+        edgeL2.onInvalidationMessage("{\"originNodeId\":\"other\",\"scope\":\"GRANT\","
+                + "\"grantId\":\"" + grantId + "\"}");
+        edgeL2.invalidateDriverPurposes(TENANT, DRIVER, List.of());
+        edgeL2.invalidateDriverPurposes(TENANT, DRIVER, Arrays.asList(null, " "));
+        edgeL2.invalidateGrant(null);
+        edgeL2.put(allow, () -> false);
+        edgeL2.put(null, () -> true);
+
+        failingL2.invalidateDriverPurposes(TENANT, DRIVER, List.of(PURPOSE));
+        failingL2.invalidateDriverHub(TENANT, DRIVER, HUB);
+        failingL2.invalidateHub(TENANT, HUB);
+        failingL2.clear();
+        failingL2.close();
+    }
+
+    @Test
+    void boundedDecisionCacheEnforcesBoundsAndInvalidationEdgeGuards() {
+        Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new BoundedDecisionCache(0, clock))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        BoundedDecisionCache l1 = new BoundedDecisionCache(4, clock);
+        UUID grantId = UUID.randomUUID();
+        UUID safeguardId = UUID.randomUUID();
+        DecisionResponse allow = allowResponse(grantId, safeguardId, 60, NOW.plusSeconds(60));
+        DecisionResponse zeroTtl = allowResponse(grantId, safeguardId, 0, NOW.plusSeconds(60));
+
+        assertThat(l1.put(null, l1.currentEpoch())).isFalse();
+        assertThat(l1.put(zeroTtl, l1.currentEpoch())).isFalse();
+        assertThat(l1.put(allow, l1.currentEpoch())).isTrue();
+        assertThat(l1.size()).isEqualTo(1);
+
+        l1.invalidateLocalDriverHubByHash(TENANT, " ", HUB);
+        l1.invalidateLocalDriverPurposesByHash(TENANT, " ", List.of(PURPOSE));
+        l1.invalidateLocalDriverPurposesByHash(
+                TENANT, BoundedDecisionCache.sha256Hex(DRIVER), Arrays.asList(" ", null));
+        l1.invalidateLocalDriverByHash(TENANT, " ");
+        l1.invalidateLocalGrant(null);
+        assertThat(l1.size()).isEqualTo(1);
+
+        l1.invalidateGrantId(grantId);
+        assertThat(l1.size()).isZero();
+        assertThat(l1.get(TENANT, DRIVER, HUB, PURPOSE, Set.of())).isEmpty();
     }
 
     private static final class InMemoryRedisBackend implements RedisL2DecisionCache.RedisBackend {

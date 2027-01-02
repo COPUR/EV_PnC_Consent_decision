@@ -41,6 +41,8 @@ KafkaOutboxPublisherTest | PASS
 OutboxRelayServiceTest | PASS
 DecisionOutboxControllerTest | PASS
 AsyncDecisionAuditSinkTest | PASS
+MockMobilityConsentServiceTest | PASS
+MockMobilityConsentControllerIntegrationTest | PASS
 
 [registry-cumulative-suites]
 SmokeTest | PASS

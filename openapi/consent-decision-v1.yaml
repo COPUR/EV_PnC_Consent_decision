@@ -111,13 +111,184 @@ paths:
           description: Session authorization result (`CAPTURED`, `CAP_EXCEEDED`, or `DENIED`)
         '409':
           description: Idempotency-Key reused with conflicting payload (`IDEMPOTENCY_KEY_CONFLICT`)
+  /.well-known/fapi2-mobility-consent-configuration:
+    get:
+      operationId: getFapi2MobilityConsentConfiguration
+      summary: FAPI 2.0 Mock Mobility Consent Service discovery metadata (CON-21 / N-03)
+      security: []
+      responses:
+        '200':
+          description: FAPI 2.0 authorization server discovery metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Fapi2DiscoveryMetadata'
+        '404':
+          description: Mock Mobility Consent Service disabled
+  /.well-known/ssf-configuration:
+    get:
+      operationId: getSsfConfiguration
+      summary: Shared Signals Framework (SSF) RFC 8417 transmitter discovery metadata (CON-21)
+      security: []
+      responses:
+        '200':
+          description: SSF configuration metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SsfDiscoveryMetadata'
+        '404':
+          description: Mock Mobility Consent Service disabled
+  /fapi2/jwks.json:
+    get:
+      operationId: getFapi2Jwks
+      summary: Public ES256 JWKS for FAPI 2.0 consent assertions and SSF SETs (T-NHS-08)
+      security: []
+      responses:
+        '200':
+          description: Public JWK Set (EC P-256 / ES256)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JwksDocument'
+        '404':
+          description: Mock Mobility Consent Service disabled
+  /fapi2/par:
+    post:
+      operationId: createFapi2Par
+      summary: Register a Pushed Authorization Request (PAR) with PKCE S256 and mTLS binding
+      security:
+        - mtlsThumbprint: []
+      parameters:
+        - $ref: '#/components/parameters/MtlsThumbprintHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Fapi2ParRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/Fapi2ParRequest'
+      responses:
+        '201':
+          description: PAR created or idempotently replayed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Fapi2ParResponse'
+        '400':
+          description: Invalid PAR payload, scope, redirect_uri, PKCE, or pseudonymous subject (RFC 9457)
+        '401':
+          description: Missing or malformed mTLS client certificate thumbprint (RFC 9457)
+        '404':
+          description: Mock Mobility Consent Service disabled
+        '409':
+          description: Idempotency-Key conflict (`IDEMPOTENCY_KEY_CONFLICT`)
+  /fapi2/token:
+    post:
+      operationId: exchangeFapi2Token
+      summary: Exchange PAR request_uri with PKCE verifier and mTLS binding for signed FAPI 2.0 assertion
+      security:
+        - mtlsThumbprint: []
+      parameters:
+        - $ref: '#/components/parameters/MtlsThumbprintHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Fapi2TokenRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/Fapi2TokenRequest'
+      responses:
+        '200':
+          description: Signed ES256 access token and consent assertion bound to cnf.x5t#S256
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Fapi2TokenResponse'
+        '400':
+          description: Invalid grant, expired/reused request_uri, or PKCE mismatch (RFC 9457)
+        '401':
+          description: Missing/mismatched mTLS thumbprint or client mismatch (RFC 9457)
+        '404':
+          description: Mock Mobility Consent Service disabled
+        '409':
+          description: Idempotency-Key conflict (`IDEMPOTENCY_KEY_CONFLICT`)
+  /fapi2/ssf/events:
+    post:
+      operationId: emitFapi2SsfEvent
+      summary: Emit an ES256-signed RFC 8417 SSF Security Event Token (SET)
+      security:
+        - mtlsThumbprint: []
+      parameters:
+        - $ref: '#/components/parameters/MtlsThumbprintHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SsfEventRequest'
+      responses:
+        '202':
+          description: Signed SSF SET accepted and stored
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SsfEventRecord'
+        '400':
+          description: Invalid or unsupported SSF event payload (RFC 9457)
+        '401':
+          description: Missing or malformed mTLS client certificate thumbprint (RFC 9457)
+        '404':
+          description: Mock Mobility Consent Service disabled
+        '409':
+          description: Idempotency-Key conflict (`IDEMPOTENCY_KEY_CONFLICT`)
+    get:
+      operationId: listFapi2SsfEvents
+      summary: List emitted SSF Security Event Tokens optionally filtered by driver_ref or event_type
+      security: []
+      parameters:
+        - name: driver_ref
+          in: query
+          required: false
+          schema: { type: string }
+        - name: event_type
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: List of recorded SSF Security Event Tokens
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SsfEventListResponse'
+        '404':
+          description: Mock Mobility Consent Service disabled
 components:
   securitySchemes:
     bearerJwt:
       type: http
       scheme: bearer
       bearerFormat: JWT
+    mtlsThumbprint:
+      type: apiKey
+      in: header
+      name: X-SSL-Client-Cert-Thumbprint
   parameters:
+    MtlsThumbprintHeader:
+      name: X-SSL-Client-Cert-Thumbprint
+      in: header
+      required: true
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9_-]{16,128}$'
     TenantIdHeader:
       name: X-Tenant-Id
       in: header
@@ -165,3 +336,149 @@ components:
         safeguardId: { type: string, format: uuid, nullable: true }
         evaluatedAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
+    Fapi2ParRequest:
+      type: object
+      required: [client_id, redirect_uri, scope, code_challenge, code_challenge_method, driver_ref, hub_id]
+      properties:
+        client_id: { type: string }
+        redirect_uri: { type: string, format: uri }
+        scope: { type: string }
+        code_challenge: { type: string, pattern: '^[A-Za-z0-9_-]{43}$' }
+        code_challenge_method: { type: string, enum: [S256] }
+        driver_ref: { type: string, pattern: '^[A-Za-z0-9._:-]{3,128}$' }
+        hub_id: { type: string }
+        state: { type: string }
+    Fapi2ParResponse:
+      type: object
+      required: [request_uri, expires_in]
+      properties:
+        request_uri: { type: string }
+        expires_in: { type: integer, format: int64 }
+    Fapi2TokenRequest:
+      type: object
+      required: [grant_type, request_uri, client_id, code_verifier]
+      properties:
+        grant_type:
+          type: string
+          enum:
+            - urn:ietf:params:oauth:grant-type:fapi2-par-assertion
+            - authorization_code
+        request_uri: { type: string }
+        client_id: { type: string }
+        code_verifier: { type: string, minLength: 43, maxLength: 128 }
+    Fapi2TokenResponse:
+      type: object
+      required: [access_token, consent_assertion, token_type, expires_in, scope, consent_version, cnf]
+      properties:
+        access_token: { type: string }
+        consent_assertion: { type: string }
+        token_type: { type: string, enum: [Bearer] }
+        expires_in: { type: integer, format: int64 }
+        scope: { type: string }
+        consent_version: { type: string, enum: [v0.2] }
+        cnf:
+          type: object
+          required: ['x5t#S256']
+          properties:
+            'x5t#S256': { type: string }
+    SsfEventRequest:
+      type: object
+      required: [event_type, driver_ref, hub_id, consent_id]
+      properties:
+        event_type:
+          type: string
+          enum:
+            - https://schemas.evpnc.org/ssf/event-type/consent-granted
+            - https://schemas.evpnc.org/ssf/event-type/consent-revoked
+            - https://schemas.evpnc.org/ssf/event-type/roaming-scope-updated
+        driver_ref: { type: string, pattern: '^[A-Za-z0-9._:-]{3,128}$' }
+        hub_id: { type: string }
+        consent_id: { type: string }
+        reason: { type: string }
+    SsfEventRecord:
+      type: object
+      required: [event_id, event_type, driver_ref, hub_id, consent_id, issued_at, set_jwt]
+      properties:
+        event_id: { type: string, format: uuid }
+        event_type: { type: string }
+        driver_ref: { type: string }
+        hub_id: { type: string }
+        consent_id: { type: string }
+        issued_at: { type: string, format: date-time }
+        set_jwt: { type: string }
+    SsfEventListResponse:
+      type: object
+      required: [events]
+      properties:
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/SsfEventRecord'
+    Fapi2DiscoveryMetadata:
+      type: object
+      required:
+        - issuer
+        - jwks_uri
+        - pushed_authorization_request_endpoint
+        - token_endpoint
+        - require_pushed_authorization_requests
+        - tls_client_certificate_bound_access_tokens
+        - grant_types_supported
+        - token_endpoint_auth_methods_supported
+        - code_challenge_methods_supported
+        - id_token_signing_alg_values_supported
+        - scopes_supported
+        - consent_version
+      properties:
+        issuer: { type: string, format: uri }
+        jwks_uri: { type: string, format: uri }
+        pushed_authorization_request_endpoint: { type: string, format: uri }
+        token_endpoint: { type: string, format: uri }
+        require_pushed_authorization_requests: { type: boolean }
+        tls_client_certificate_bound_access_tokens: { type: boolean }
+        grant_types_supported:
+          type: array
+          items: { type: string }
+        token_endpoint_auth_methods_supported:
+          type: array
+          items: { type: string }
+        code_challenge_methods_supported:
+          type: array
+          items: { type: string }
+        id_token_signing_alg_values_supported:
+          type: array
+          items: { type: string }
+        scopes_supported:
+          type: array
+          items: { type: string }
+        consent_version: { type: string }
+    SsfDiscoveryMetadata:
+      type: object
+      required: [issuer, jwks_uri, events_endpoint, delivery_methods_supported, events_supported]
+      properties:
+        issuer: { type: string, format: uri }
+        jwks_uri: { type: string, format: uri }
+        events_endpoint: { type: string, format: uri }
+        delivery_methods_supported:
+          type: array
+          items: { type: string, format: uri }
+        events_supported:
+          type: array
+          items: { type: string, format: uri }
+    JwksDocument:
+      type: object
+      required: [keys]
+      properties:
+        keys:
+          type: array
+          items:
+            type: object
+            required: [kty, crv, kid, alg, use, x, y]
+            properties:
+              kty: { type: string, enum: [EC] }
+              crv: { type: string, enum: [P-256] }
+              kid: { type: string }
+              alg: { type: string, enum: [ES256] }
+              use: { type: string, enum: [sig] }
+              x: { type: string }
+              y: { type: string }

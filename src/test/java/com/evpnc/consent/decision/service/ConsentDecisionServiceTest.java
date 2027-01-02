@@ -386,6 +386,97 @@ class ConsentDecisionServiceTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void coversPurposeMismatchRevocationPrecedenceExpiryAndSafeguardFailureBranches() {
+        UUID sgId = UUID.randomUUID();
+        UUID grantId = UUID.randomUUID();
+        Instant now = clock.instant();
+
+        // No grant for requested purpose, but another active purpose exists -> PURPOSE_NOT_CONSENTED.
+        store.upsertSafeguard(activeSafeguard(sgId, 1, now.plusSeconds(3600)));
+        store.upsertGrant(new GrantProjection(
+                UUID.randomUUID(), TENANT, 1, DRIVER, HUB,
+                Set.of("OTHER_PURPOSE"), Set.of("TOKEN_UID"), GrantStatus.ACTIVE, sgId,
+                now.minusSeconds(10), now.plusSeconds(3600), null, now));
+        assertThat(evaluate(Set.of("TOKEN_UID")).reasonCode())
+                .isEqualTo(DecisionReasonCode.PURPOSE_NOT_CONSENTED);
+
+        // No local grant, Redis revocation marker exists -> GRANT_REVOKED.
+        UUID remoteRevId = UUID.randomUUID();
+        ConsentDecisionService withRedisMarker = new ConsentDecisionService(
+                store, cache, auditSink, clock, 60, 900,
+                (t, d, p) -> Optional.of(new ConsentDecisionService.RevocationMarker(remoteRevId, 2L, now)));
+        DecisionResponse markerOnly = withRedisMarker.evaluate(new ConsentDecisionService.EvaluateCommand(
+                TENANT, "drv-marker-only", HUB, PURPOSE, Set.of("TOKEN_UID"), null, null));
+        assertThat(markerOnly.reasonCode()).isEqualTo(DecisionReasonCode.GRANT_REVOKED);
+        assertThat(markerOnly.grantId()).isEqualTo(remoteRevId);
+
+        // Local revocation + newer Redis marker picks newer marker; older Redis marker keeps local.
+        UUID localRevId = UUID.randomUUID();
+        store.upsertGrant(new GrantProjection(
+                localRevId, TENANT, 2, "drv-both-rev", HUB,
+                Set.of(PURPOSE), Set.of("TOKEN_UID"), GrantStatus.REVOKED, sgId,
+                now.minusSeconds(100), now.plusSeconds(3600), now.minusSeconds(20), now.minusSeconds(20)));
+        ConsentDecisionService withNewerRedis = new ConsentDecisionService(
+                store, cache, auditSink, clock, 60, 900,
+                (t, d, p) -> Optional.of(new ConsentDecisionService.RevocationMarker(
+                        remoteRevId, 3L, now.plusSeconds(5))));
+        assertThat(withNewerRedis.evaluate(new ConsentDecisionService.EvaluateCommand(
+                TENANT, "drv-both-rev", "other-hub", PURPOSE, Set.of("TOKEN_UID"), "c-1", null)).grantId())
+                .isEqualTo(remoteRevId);
+        ConsentDecisionService withOlderRedis = new ConsentDecisionService(
+                store, cache, auditSink, clock, 60, 900,
+                (t, d, p) -> Optional.of(new ConsentDecisionService.RevocationMarker(
+                        remoteRevId, 1L, now.minusSeconds(50))));
+        assertThat(withOlderRedis.evaluate(new ConsentDecisionService.EvaluateCommand(
+                TENANT, "drv-both-rev", "other-hub", PURPOSE, Set.of("TOKEN_UID"), "c-2", null)).grantId())
+                .isEqualTo(localRevId);
+
+        // Expired grant -> GRANT_EXPIRED.
+        store.upsertGrant(activeGrant(grantId, 1, sgId, Set.of("TOKEN_UID"), now.minusSeconds(1)));
+        assertThat(evaluate(Set.of("TOKEN_UID")).reasonCode()).isEqualTo(DecisionReasonCode.GRANT_EXPIRED);
+
+        // Missing safeguard, revoked safeguard, and expired safeguard -> fail-closed reason codes.
+        store.upsertGrant(new GrantProjection(
+                UUID.randomUUID(), TENANT, 1, "drv-nosg", "hub-nosg",
+                Set.of(PURPOSE), Set.of("TOKEN_UID"), GrantStatus.ACTIVE, null,
+                now.minusSeconds(10), now.plusSeconds(3600), null, now));
+        assertThat(service.evaluate(new ConsentDecisionService.EvaluateCommand(
+                TENANT, "drv-nosg", "hub-nosg", PURPOSE, Set.of("TOKEN_UID"), "c-nosg", null)).reasonCode())
+                .isEqualTo(DecisionReasonCode.NO_VALID_SAFEGUARD);
+
+        UUID revSgId = UUID.randomUUID();
+        store.upsertSafeguard(new SafeguardProjection(
+                revSgId, TENANT, 1, "hub-revsg", "DE", "SCC", SafeguardStatus.REVOKED, "R",
+                now.minusSeconds(60), now.plusSeconds(3600), now));
+        store.upsertGrant(new GrantProjection(
+                UUID.randomUUID(), TENANT, 1, "drv-revsg", "hub-revsg",
+                Set.of(PURPOSE), Set.of("TOKEN_UID"), GrantStatus.ACTIVE, revSgId,
+                now.minusSeconds(10), now.plusSeconds(3600), null, now));
+        assertThat(service.evaluate(new ConsentDecisionService.EvaluateCommand(
+                TENANT, "drv-revsg", "hub-revsg", PURPOSE, Set.of("TOKEN_UID"), "c-revsg", null)).reasonCode())
+                .isEqualTo(DecisionReasonCode.SAFEGUARD_REVOKED);
+
+        UUID expSgId = UUID.randomUUID();
+        store.upsertSafeguard(new SafeguardProjection(
+                expSgId, TENANT, 1, "hub-expsg", "DE", "SCC", SafeguardStatus.ACTIVE, "E",
+                now.minusSeconds(60), now.minusSeconds(1), now));
+        store.upsertGrant(new GrantProjection(
+                UUID.randomUUID(), TENANT, 1, "drv-expsg", "hub-expsg",
+                Set.of(PURPOSE), Set.of("TOKEN_UID"), GrantStatus.ACTIVE, expSgId,
+                now.minusSeconds(10), now.plusSeconds(3600), null, now));
+        assertThat(service.evaluate(new ConsentDecisionService.EvaluateCommand(
+                TENANT, "drv-expsg", "hub-expsg", PURPOSE, Set.of("TOKEN_UID"), "c-expsg", null)).reasonCode())
+                .isEqualTo(DecisionReasonCode.SAFEGUARD_EXPIRED);
+
+        assertThatThrownBy(() -> service.evaluate(new ConsentDecisionService.EvaluateCommand(
+                " ", DRIVER, HUB, PURPOSE, Set.of("TOKEN_UID"), "c", null)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> service.evaluate(new ConsentDecisionService.EvaluateCommand(
+                TENANT, DRIVER, HUB, PURPOSE, Set.of(), "c", null)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private DecisionResponse evaluate(Set<String> categories) {
         return evaluateForDriver(DRIVER, categories);
     }
