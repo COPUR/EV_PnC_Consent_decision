@@ -514,6 +514,207 @@ class MockMobilityConsentServiceTest {
                 .isEqualTo("INVALID_SCOPE");
     }
 
+    @Test
+    void parAndTokenIdempotencyExpireAtActualObjectTtlAndBindIssuer() {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(Instant.parse("2026-12-30T18:00:00Z"));
+        Clock mutableClock = new Clock() {
+            @Override
+            public ZoneOffset getZone() {
+                return ZoneOffset.UTC;
+            }
+
+            @Override
+            public Clock withZone(java.time.ZoneId zone) {
+                return this;
+            }
+
+            @Override
+            public Instant instant() {
+                return nowRef.get();
+            }
+        };
+
+        // PAR TTL (90s) < assertion TTL (300s): replaying PAR after 90s must NOT return an expired request_uri.
+        MockMobilityConsentService parTtlSvc = new MockMobilityConsentService(
+                true, "local", "http://localhost:18100", 90L, 300L, 10, 10, mutableClock);
+        String challenge = sha256Base64Url(VERIFIER);
+        MockMobilityConsentService.ParCommand parCmd = new MockMobilityConsentService.ParCommand(
+                "emsp-client-01", "https://emsp.example.test/cb", "mobility:consent:v0.2",
+                challenge, "S256", "drv_pnc_ttl1", "hubject", "st-ttl");
+
+        MockMobilityConsentService.ParResult firstPar = parTtlSvc.createPushedAuthorizationRequest(
+                parCmd, THUMBPRINT, "idem-par-ttl");
+        nowRef.set(nowRef.get().plusSeconds(90L));
+        MockMobilityConsentService.ParResult refreshedPar = parTtlSvc.createPushedAuthorizationRequest(
+                parCmd, THUMBPRINT, "idem-par-ttl");
+        assertThat(refreshedPar.requestUri()).isNotEqualTo(firstPar.requestUri());
+
+        // Token issuer is validated before idempotency replay and included in fingerprint.
+        MockMobilityConsentService.TokenCommand tokCmd = new MockMobilityConsentService.TokenCommand(
+                MockMobilityConsentService.GRANT_TYPE_PAR_ASSERTION,
+                refreshedPar.requestUri(), "emsp-client-01", VERIFIER);
+        MockMobilityConsentService.TokenAssertionResult tok = parTtlSvc.exchangeParForAssertion(
+                tokCmd, THUMBPRINT, ISSUER, "idem-tok-iss");
+        assertThat(tok.consentVersion()).isEqualTo("v0.2");
+        assertThatThrownBy(() -> parTtlSvc.exchangeParForAssertion(tokCmd, THUMBPRINT, " ", "idem-tok-iss"))
+                .isInstanceOf(MockMobilityConsentException.class)
+                .extracting("code")
+                .isEqualTo("INVALID_ISSUER");
+        assertThatThrownBy(() -> parTtlSvc.exchangeParForAssertion(
+                tokCmd, THUMBPRINT, "https://other-issuer.local", "idem-tok-iss"))
+                .isInstanceOf(MockMobilityConsentException.class)
+                .extracting("code")
+                .isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
+
+        // Token TTL (60s) < PAR TTL (300s): replaying token after 60s must NOT return an expired JWT.
+        MockMobilityConsentService tokTtlSvc = new MockMobilityConsentService(
+                true, "local", "http://localhost:18100", 300L, 60L, 10, 10, mutableClock);
+        MockMobilityConsentService.ParResult longPar = tokTtlSvc.createPushedAuthorizationRequest(
+                parCmd, THUMBPRINT, null);
+        MockMobilityConsentService.TokenCommand longParTok = new MockMobilityConsentService.TokenCommand(
+                MockMobilityConsentService.GRANT_TYPE_PAR_ASSERTION,
+                longPar.requestUri(), "emsp-client-01", VERIFIER);
+        tokTtlSvc.exchangeParForAssertion(longParTok, THUMBPRINT, ISSUER, "idem-tok-ttl");
+        nowRef.set(nowRef.get().plusSeconds(60L));
+        assertThatThrownBy(() -> tokTtlSvc.exchangeParForAssertion(
+                longParTok, THUMBPRINT, ISSUER, "idem-tok-ttl"))
+                .isInstanceOf(MockMobilityConsentException.class)
+                .extracting("code")
+                .isEqualTo("REQUEST_URI_ALREADY_USED");
+
+        // SSF issuer is validated before idempotency replay and included in fingerprint.
+        MockMobilityConsentService.SsfEventCommand ssfCmd = new MockMobilityConsentService.SsfEventCommand(
+                MockMobilityConsentService.SSF_EVENT_CONSENT_GRANTED,
+                "drv_pnc_ttl1", "hubject", "c-ttl-1", "ok");
+        parTtlSvc.emitSsfEvent(ssfCmd, THUMBPRINT, ISSUER, "idem-ssf-iss");
+        assertThatThrownBy(() -> parTtlSvc.emitSsfEvent(ssfCmd, THUMBPRINT, "", "idem-ssf-iss"))
+                .isInstanceOf(MockMobilityConsentException.class)
+                .extracting("code")
+                .isEqualTo("INVALID_ISSUER");
+        assertThatThrownBy(() -> parTtlSvc.emitSsfEvent(
+                ssfCmd, THUMBPRINT, "https://other-issuer.local", "idem-ssf-iss"))
+                .isInstanceOf(MockMobilityConsentException.class)
+                .extracting("code")
+                .isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
+    }
+
+    @Test
+    void enforcesInputBoundsControlCharGuardsPortRangeSsfRingBufferAndStrictVerification() {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(Instant.parse("2026-12-30T18:00:00Z"));
+        Clock mutableClock = new Clock() {
+            @Override
+            public ZoneOffset getZone() {
+                return ZoneOffset.UTC;
+            }
+
+            @Override
+            public Clock withZone(java.time.ZoneId zone) {
+                return this;
+            }
+
+            @Override
+            public Instant instant() {
+                return nowRef.get();
+            }
+        };
+        MockMobilityConsentService service = new MockMobilityConsentService(
+                true, "local", "http://localhost:18100", 90L, 300L, 10, 10, mutableClock);
+        String challenge = sha256Base64Url(VERIFIER);
+
+        // Oversized or control-character fields fail closed.
+        String over128 = "a".repeat(129);
+        assertThatThrownBy(() -> service.createPushedAuthorizationRequest(
+                new MockMobilityConsentService.ParCommand(
+                        over128, "https://emsp.example.test/cb", "mobility:consent:v0.2",
+                        challenge, "S256", "drv_pnc_b1", "hubject", "st"),
+                THUMBPRINT, null))
+                .isInstanceOf(MockMobilityConsentException.class)
+                .extracting("code")
+                .isEqualTo("INVALID_CLIENT");
+
+        assertThatThrownBy(() -> service.createPushedAuthorizationRequest(
+                new MockMobilityConsentService.ParCommand(
+                        "emsp-01\r\nInjected", "https://emsp.example.test/cb", "mobility:consent:v0.2",
+                        challenge, "S256", "drv_pnc_b1", "hubject", "st"),
+                THUMBPRINT, null))
+                .isInstanceOf(MockMobilityConsentException.class)
+                .extracting("code")
+                .isEqualTo("INVALID_CLIENT");
+
+        assertThatThrownBy(() -> service.createPushedAuthorizationRequest(
+                new MockMobilityConsentService.ParCommand(
+                        "emsp-01", "https://emsp.example.test/cb", "mobility:consent:v0.2",
+                        challenge, "S256", "drv_pnc_b1", "hubject", "s".repeat(257)),
+                THUMBPRINT, null))
+                .isInstanceOf(MockMobilityConsentException.class)
+                .extracting("code")
+                .isEqualTo("INVALID_REQUEST");
+
+        assertThatThrownBy(() -> service.createPushedAuthorizationRequest(
+                new MockMobilityConsentService.ParCommand(
+                        "emsp-01", "https://emsp.example.test/cb", "mobility:consent:v0.2",
+                        challenge, "S256", "drv_pnc_b1", "hubject", "st"),
+                THUMBPRINT, "k".repeat(129)))
+                .isInstanceOf(MockMobilityConsentException.class)
+                .extracting("code")
+                .isEqualTo("INVALID_IDEMPOTENCY_KEY");
+
+        assertThatThrownBy(() -> service.createPushedAuthorizationRequest(
+                new MockMobilityConsentService.ParCommand(
+                        "emsp-01", "https://emsp.example.test:70000/cb", "mobility:consent:v0.2",
+                        challenge, "S256", "drv_pnc_b1", "hubject", "st"),
+                THUMBPRINT, null))
+                .isInstanceOf(MockMobilityConsentException.class)
+                .extracting("code")
+                .isEqualTo("INVALID_REDIRECT_URI");
+
+        assertThatThrownBy(() -> service.emitSsfEvent(
+                new MockMobilityConsentService.SsfEventCommand(
+                        MockMobilityConsentService.SSF_EVENT_CONSENT_REVOKED,
+                        "drv_pnc_b1", "hubject", "c-1", "r".repeat(513)),
+                THUMBPRINT, ISSUER, null))
+                .isInstanceOf(MockMobilityConsentException.class)
+                .extracting("code")
+                .isEqualTo("INVALID_SSF_EVENT");
+
+        // Client mismatch fails closed with CLIENT_MISMATCH; padded thumbprint trims cleanly in verification.
+        MockMobilityConsentService.ParResult par = service.createPushedAuthorizationRequest(
+                new MockMobilityConsentService.ParCommand(
+                        "emsp-01", "https://emsp.example.test/cb", "mobility:consent:v0.2",
+                        challenge, "S256", "drv_pnc_b2", "hubject", "st"),
+                THUMBPRINT, null);
+        assertThatThrownBy(() -> service.exchangeParForAssertion(
+                new MockMobilityConsentService.TokenCommand(
+                        MockMobilityConsentService.GRANT_TYPE_PAR_ASSERTION,
+                        par.requestUri(), "other-client", VERIFIER),
+                THUMBPRINT, ISSUER, null))
+                .isInstanceOf(MockMobilityConsentException.class)
+                .extracting("code")
+                .isEqualTo("CLIENT_MISMATCH");
+
+        MockMobilityConsentService.TokenAssertionResult tok = service.exchangeParForAssertion(
+                new MockMobilityConsentService.TokenCommand(
+                        MockMobilityConsentService.GRANT_TYPE_PAR_ASSERTION,
+                        par.requestUri(), "emsp-01", VERIFIER),
+                THUMBPRINT, ISSUER, null);
+        assertThat(service.verifyAssertion(tok.consentAssertion(), " " + THUMBPRINT + " ")).isTrue();
+
+        // Future SSF SET iat beyond clock skew fails verifySsfEvent; ring buffer bounds at maxSsfEvents.
+        MockMobilityConsentService.SsfEventRecord latest = null;
+        for (int i = 0; i < 12; i++) {
+            latest = service.emitSsfEvent(
+                    new MockMobilityConsentService.SsfEventCommand(
+                            MockMobilityConsentService.SSF_EVENT_CONSENT_GRANTED,
+                            "drv_pnc_ring", "hubject", "c-ring-" + i, "ok"),
+                    THUMBPRINT, ISSUER, "idem-ring-" + i);
+        }
+        assertThat(service.listSsfEvents("drv_pnc_ring", MockMobilityConsentService.SSF_EVENT_CONSENT_GRANTED))
+                .hasSize(10);
+        assertThat(service.verifySsfEvent(latest.setJwt(), " " + THUMBPRINT + " ")).isTrue();
+        nowRef.set(nowRef.get().minusSeconds(120L));
+        assertThat(service.verifySsfEvent(latest.setJwt(), THUMBPRINT)).isFalse();
+    }
+
     private static String sha256Base64Url(String verifier) {
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256")

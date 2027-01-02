@@ -285,6 +285,36 @@ class RedisL2DecisionCacheTest {
         failingL2.close();
     }
 
+    @Test
+    void boundedDecisionCacheEnforcesBoundsAndInvalidationEdgeGuards() {
+        Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new BoundedDecisionCache(0, clock))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        BoundedDecisionCache l1 = new BoundedDecisionCache(4, clock);
+        UUID grantId = UUID.randomUUID();
+        UUID safeguardId = UUID.randomUUID();
+        DecisionResponse allow = allowResponse(grantId, safeguardId, 60, NOW.plusSeconds(60));
+        DecisionResponse zeroTtl = allowResponse(grantId, safeguardId, 0, NOW.plusSeconds(60));
+
+        assertThat(l1.put(null, l1.currentEpoch())).isFalse();
+        assertThat(l1.put(zeroTtl, l1.currentEpoch())).isFalse();
+        assertThat(l1.put(allow, l1.currentEpoch())).isTrue();
+        assertThat(l1.size()).isEqualTo(1);
+
+        l1.invalidateLocalDriverHubByHash(TENANT, " ", HUB);
+        l1.invalidateLocalDriverPurposesByHash(TENANT, " ", List.of(PURPOSE));
+        l1.invalidateLocalDriverPurposesByHash(
+                TENANT, BoundedDecisionCache.sha256Hex(DRIVER), Arrays.asList(" ", null));
+        l1.invalidateLocalDriverByHash(TENANT, " ");
+        l1.invalidateLocalGrant(null);
+        assertThat(l1.size()).isEqualTo(1);
+
+        l1.invalidateGrantId(grantId);
+        assertThat(l1.size()).isZero();
+        assertThat(l1.get(TENANT, DRIVER, HUB, PURPOSE, Set.of())).isEmpty();
+    }
+
     private static final class InMemoryRedisBackend implements RedisL2DecisionCache.RedisBackend {
 
         private final java.util.function.Supplier<Instant> nowSupplier;
