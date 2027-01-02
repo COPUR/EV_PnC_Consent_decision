@@ -18,6 +18,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -214,6 +215,228 @@ class MockMobilityConsentServiceTest {
                 "mobility:roaming:authorize",
                 "mobility:roaming:revoke",
                 "mobility:roaming:read"));
+    }
+
+    @Test
+    void boundedParStoreEvictsOnlyOldestEntryWithoutWipingActiveEntries() {
+        Clock clock = Clock.fixed(Instant.parse("2026-12-30T18:00:00Z"), ZoneOffset.UTC);
+        // min maxParEntries is 10
+        MockMobilityConsentService service = new MockMobilityConsentService(
+                true, "local", "http://localhost:18100", 90L, 300L, 10, 10, clock);
+        String challenge = sha256Base64Url(VERIFIER);
+
+        MockMobilityConsentService.ParResult first = null;
+        MockMobilityConsentService.ParResult lastActive = null;
+        for (int i = 0; i < 11; i++) {
+            MockMobilityConsentService.ParResult created = service.createPushedAuthorizationRequest(
+                    new MockMobilityConsentService.ParCommand(
+                            "emsp-client-01",
+                            "https://emsp.example.test/callback",
+                            "mobility:consent:v0.2",
+                            challenge,
+                            "S256",
+                            "drv_pnc_" + String.format("%03d", i),
+                            "hubject",
+                            "st-" + i),
+                    THUMBPRINT,
+                    null);
+            if (i == 0) {
+                first = created;
+            }
+            if (i == 9) {
+                lastActive = created;
+            }
+        }
+
+        // Oldest entry (index 0) was evicted on the 11th insert, while active entry (index 9) remains valid.
+        String evictedUri = first.requestUri();
+        assertThatThrownBy(() -> service.exchangeParForAssertion(
+                new MockMobilityConsentService.TokenCommand(
+                        MockMobilityConsentService.GRANT_TYPE_PAR_ASSERTION,
+                        evictedUri, "emsp-client-01", VERIFIER),
+                THUMBPRINT, ISSUER, null))
+                .isInstanceOf(MockMobilityConsentException.class)
+                .extracting("code")
+                .isEqualTo("INVALID_GRANT");
+
+        MockMobilityConsentService.TokenAssertionResult exchanged = service.exchangeParForAssertion(
+                new MockMobilityConsentService.TokenCommand(
+                        MockMobilityConsentService.GRANT_TYPE_PAR_ASSERTION,
+                        lastActive.requestUri(), "emsp-client-01", VERIFIER),
+                THUMBPRINT, ISSUER, null);
+        assertThat(exchanged.consentVersion()).isEqualTo("v0.2");
+    }
+
+    @Test
+    void lengthPrefixedIdempotencyPreventsDelimiterCollisionAndTracksStateAndBoundsCache() {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(Instant.parse("2026-12-30T18:00:00Z"));
+        Clock mutableClock = new Clock() {
+            @Override
+            public ZoneOffset getZone() {
+                return ZoneOffset.UTC;
+            }
+
+            @Override
+            public Clock withZone(java.time.ZoneId zone) {
+                return this;
+            }
+
+            @Override
+            public Instant instant() {
+                return nowRef.get();
+            }
+        };
+        MockMobilityConsentService service = new MockMobilityConsentService(
+                true, "local", "http://localhost:18100", 90L, 300L, 10, 10, mutableClock);
+        String challenge = sha256Base64Url(VERIFIER);
+
+        // Same PAR Idempotency-Key with a different state must fail closed with 409 IDEMPOTENCY_KEY_CONFLICT.
+        service.createPushedAuthorizationRequest(
+                new MockMobilityConsentService.ParCommand(
+                        "emsp-client-01", "https://emsp.example.test/cb", "mobility:consent:v0.2",
+                        challenge, "S256", "drv_pnc_state", "hubject", "state-A"),
+                THUMBPRINT, "idem-state-1");
+        assertThatThrownBy(() -> service.createPushedAuthorizationRequest(
+                new MockMobilityConsentService.ParCommand(
+                        "emsp-client-01", "https://emsp.example.test/cb", "mobility:consent:v0.2",
+                        challenge, "S256", "drv_pnc_state", "hubject", "state-B"),
+                THUMBPRINT, "idem-state-1"))
+                .isInstanceOf(MockMobilityConsentException.class)
+                .extracting("code")
+                .isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
+
+        // Pipe-delimiter collision across hub_id / consent_id / reason must NOT collide on SSF idempotency.
+        service.emitSsfEvent(
+                new MockMobilityConsentService.SsfEventCommand(
+                        MockMobilityConsentService.SSF_EVENT_CONSENT_REVOKED,
+                        "drv_pnc_pipe", "hub|a", "c1", "r"),
+                THUMBPRINT, ISSUER, "idem-ssf-pipe");
+        assertThatThrownBy(() -> service.emitSsfEvent(
+                new MockMobilityConsentService.SsfEventCommand(
+                        MockMobilityConsentService.SSF_EVENT_CONSENT_REVOKED,
+                        "drv_pnc_pipe", "hub", "a|c1", "r"),
+                THUMBPRINT, ISSUER, "idem-ssf-pipe"))
+                .isInstanceOf(MockMobilityConsentException.class)
+                .extracting("code")
+                .isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
+
+        // Idempotency cache evicts expired entries after TTL so stale keys do not leak memory forever.
+        nowRef.set(nowRef.get().plusSeconds(1000L));
+        MockMobilityConsentService.SsfEventRecord afterTtl = service.emitSsfEvent(
+                new MockMobilityConsentService.SsfEventCommand(
+                        MockMobilityConsentService.SSF_EVENT_CONSENT_GRANTED,
+                        "drv_pnc_pipe", "hubject", "c-new", "renewed"),
+                THUMBPRINT, ISSUER, "idem-ssf-pipe");
+        assertThat(afterTtl.eventType()).isEqualTo(MockMobilityConsentService.SSF_EVENT_CONSENT_GRANTED);
+    }
+
+    @Test
+    void enforcesStrictPkceMtlsRedirectUriKvkkPiiProdAliasExactExpiryAndJwksHygiene() {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(Instant.parse("2026-12-30T18:00:00Z"));
+        Clock mutableClock = new Clock() {
+            @Override
+            public ZoneOffset getZone() {
+                return ZoneOffset.UTC;
+            }
+
+            @Override
+            public Clock withZone(java.time.ZoneId zone) {
+                return this;
+            }
+
+            @Override
+            public Instant instant() {
+                return nowRef.get();
+            }
+        };
+
+        // Production alias ("prod" and padded " production ") forbidden on non-loopback origin.
+        assertThatThrownBy(() -> new MockMobilityConsentService(
+                true, "prod", "https://prod.example.com", 90L, 300L, 100, 100, mutableClock))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("forbidden");
+        assertThatThrownBy(() -> new MockMobilityConsentService(
+                true, " production ", "", 90L, 300L, 100, 100, mutableClock))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("forbidden");
+
+        MockMobilityConsentService service = new MockMobilityConsentService(
+                true, "local", "http://localhost:18100", 90L, 300L, 100, 100, mutableClock);
+        String challenge = sha256Base64Url(VERIFIER);
+
+        // JWKS must never expose private EC coordinate "d".
+        assertThat(service.jwkSetJson().toString()).doesNotContain("\"d\"");
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> jwksKeys = (List<Map<String, Object>>) service.jwkSetJson().get("keys");
+        assertThat(jwksKeys).hasSize(1);
+        assertThat(jwksKeys.get(0)).doesNotContainKey("d");
+
+        // Malformed mTLS thumbprint rejected fail-closed.
+        MockMobilityConsentService.ParCommand validPar = new MockMobilityConsentService.ParCommand(
+                "emsp-client-01", "https://emsp.example.test/cb", "mobility:consent:v0.2",
+                challenge, "S256", "drv_pnc_010", "hubject", "st-1");
+        assertThatThrownBy(() -> service.createPushedAuthorizationRequest(validPar, "bad thumb<script>", null))
+                .isInstanceOf(MockMobilityConsentException.class)
+                .extracting("code")
+                .isEqualTo("INVALID_MTLS_THUMBPRINT");
+
+        // Malformed PKCE code_challenge (not 43-char base64url SHA-256) rejected fail-closed.
+        MockMobilityConsentService.ParCommand badChallenge = new MockMobilityConsentService.ParCommand(
+                "emsp-client-01", "https://emsp.example.test/cb", "mobility:consent:v0.2",
+                "short-challenge", "S256", "drv_pnc_010", "hubject", "st-1");
+        assertThatThrownBy(() -> service.createPushedAuthorizationRequest(badChallenge, THUMBPRINT, null))
+                .isInstanceOf(MockMobilityConsentException.class)
+                .extracting("code")
+                .isEqualTo("INVALID_PKCE");
+
+        // Redirect URIs with fragment, userinfo, missing host, or non-loopback http rejected fail-closed.
+        for (String badRedirect : List.of(
+                "https://emsp.example.test/cb#frag",
+                "https://user:pass@emsp.example.test/cb",
+                "https:///no-host",
+                "http://emsp.example.test/cb",
+                "https://emsp.example.test/cb\\evil")) {
+            MockMobilityConsentService.ParCommand badUriPar = new MockMobilityConsentService.ParCommand(
+                    "emsp-client-01", badRedirect, "mobility:consent:v0.2",
+                    challenge, "S256", "drv_pnc_010", "hubject", "st-1");
+            assertThatThrownBy(() -> service.createPushedAuthorizationRequest(badUriPar, THUMBPRINT, null))
+                    .isInstanceOf(MockMobilityConsentException.class)
+                    .extracting("code")
+                    .isEqualTo("INVALID_REDIRECT_URI");
+        }
+
+        // KVKK / ADR-0013 pseudonymous driver_ref guard rejects emails and 11-digit TCKN.
+        for (String piiDriver : List.of("alice@example.com", "12345678901", "drv with spaces")) {
+            MockMobilityConsentService.ParCommand piiPar = new MockMobilityConsentService.ParCommand(
+                    "emsp-client-01", "https://emsp.example.test/cb", "mobility:consent:v0.2",
+                    challenge, "S256", piiDriver, "hubject", "st-1");
+            assertThatThrownBy(() -> service.createPushedAuthorizationRequest(piiPar, THUMBPRINT, null))
+                    .isInstanceOf(MockMobilityConsentException.class)
+                    .extracting("code")
+                    .isEqualTo("INVALID_SUBJECT");
+        }
+
+        // Exact expiry instant (now == expiresAt) fails closed with REQUEST_URI_EXPIRED.
+        MockMobilityConsentService.ParResult par = service.createPushedAuthorizationRequest(
+                validPar, THUMBPRINT, null);
+        nowRef.set(nowRef.get().plusSeconds(90L));
+        assertThatThrownBy(() -> service.exchangeParForAssertion(
+                new MockMobilityConsentService.TokenCommand(
+                        MockMobilityConsentService.GRANT_TYPE_PAR_ASSERTION,
+                        par.requestUri(), "emsp-client-01", VERIFIER),
+                THUMBPRINT, ISSUER, null))
+                .isInstanceOf(MockMobilityConsentException.class)
+                .extracting("code")
+                .isEqualTo("REQUEST_URI_EXPIRED");
+
+        // Disabled service rejects PAR, token, and SSF operations with MOCK_SERVICE_DISABLED.
+        MockMobilityConsentService disabled = new MockMobilityConsentService(
+                false, "production", "https://prod.example.com", 90L, 300L, 100, 100, mutableClock);
+        assertThat(disabled.isEnabled()).isFalse();
+        assertThatThrownBy(() -> disabled.createPushedAuthorizationRequest(validPar, THUMBPRINT, null))
+                .isInstanceOf(MockMobilityConsentException.class)
+                .extracting("code")
+                .isEqualTo("MOCK_SERVICE_DISABLED");
     }
 
     private static String sha256Base64Url(String verifier) {

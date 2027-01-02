@@ -259,6 +259,231 @@ class PostgresRedisConsentStoreTest {
                 .isInstanceOf(com.evpnc.consent.decision.api.DecisionApiException.class);
     }
 
+    @Test
+    void coversRedisRevocationMarkersSpendCapPostgresIdempotencyAndCommandCacheEdges() {
+        ConsentReadModelStore readModel = new ConsentReadModelStore(
+                new BoundedDecisionCache(100, Clock.systemUTC()));
+        Instant now = Instant.parse("2026-12-20T10:00:00Z");
+        Map<String, String> redisKv = new ConcurrentHashMap<>();
+
+        Jedis fakeJedis = new Jedis() {
+            @Override
+            public String set(String key, String value) {
+                redisKv.put(key, value);
+                return "OK";
+            }
+
+            @Override
+            public long setnx(String key, String value) {
+                return redisKv.putIfAbsent(key, value) == null ? 1L : 0L;
+            }
+
+            @Override
+            public String get(String key) {
+                return redisKv.get(key);
+            }
+
+            @Override
+            public Object eval(String script, List<String> keys, List<String> args) {
+                String k0 = keys.get(0);
+                if (script.contains("INCRBY")) {
+                    long cap = Long.parseLong(redisKv.getOrDefault(k0, "0"));
+                    long spent = Long.parseLong(redisKv.getOrDefault(keys.get(1), "0"));
+                    long amt = Long.parseLong(args.get(0));
+                    if (spent + amt > cap) {
+                        return 0L;
+                    }
+                    redisKv.put(keys.get(1), Long.toString(spent + amt));
+                    return 1L;
+                }
+                redisKv.put(k0, args.get(1));
+                return 1L;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        JedisPool fakePool = Mockito.mock(JedisPool.class);
+        Mockito.when(fakePool.getResource()).thenReturn(fakeJedis);
+
+        PostgresRedisConsentStore redisStore = new PostgresRedisConsentStore(
+                readModel, "", false, () -> stubIdempotencyConn(Map.of()), fakePool);
+
+        // Blank DB with databaseRequired=true fails closed on initializeAndHydrate.
+        PostgresRedisConsentStore requiredMissingDb = new PostgresRedisConsentStore(
+                readModel, "", true, () -> stubIdempotencyConn(Map.of()), null);
+        assertThatThrownBy(requiredMissingDb::initializeAndHydrate)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("DATABASE_URL");
+        requiredMissingDb.migrateSchema();
+        requiredMissingDb.saveSession(UUID.randomUUID(), "tr-01", UUID.randomUUID(), UUID.randomUUID(),
+                "drv-1", "TR*1", 100L, "TRY", "CAPTURED", now);
+        assertThat(requiredMissingDb.tryDebitSpendCap("tr-01", "drv-1", -1L)).isFalse();
+        assertThat(requiredMissingDb.findRedisRevocationMarker(null, "drv-1", "P")).isEmpty();
+
+        // Redis spend cap set + Lua debit allow & deny.
+        UUID grantId = UUID.randomUUID();
+        UUID sgId = UUID.randomUUID();
+        GrantProjection active = new GrantProjection(
+                grantId, "tr-01", 1L, "drv-redis-1", "hubject",
+                Set.of("CHARGING_AUTHORISATION"), Set.of("EMAID"), GrantStatus.ACTIVE,
+                sgId, now.minusSeconds(30), now.plusSeconds(3600), null, now);
+        redisStore.saveGrant(new PostgresRedisConsentStore.GrantRecord(
+                active, "mnd-r1", "TR*EMS*R1*1", 500L, "jws-1"));
+        assertThat(redisStore.tryDebitSpendCap("tr-01", "drv-redis-1", 300L)).isTrue();
+        assertThat(redisStore.tryDebitSpendCap("tr-01", "drv-redis-1", 300L)).isFalse();
+
+        // Redis revocation marker persisted on REVOKED grant & readable via findRedisRevocationMarker.
+        assertThat(redisStore.findRedisRevocationMarker("tr-01", "drv-redis-1", "CHARGING_AUTHORISATION"))
+                .isEmpty();
+        GrantProjection revoked = new GrantProjection(
+                grantId, "tr-01", 2L, "drv-redis-1", "hubject",
+                Set.of("CHARGING_AUTHORISATION"), Set.of("EMAID"), GrantStatus.REVOKED,
+                sgId, now.minusSeconds(30), now.plusSeconds(3600), now, now);
+        redisStore.saveGrant(new PostgresRedisConsentStore.GrantRecord(
+                revoked, "mnd-r1", "TR*EMS*R1*1", 500L, "jws-2"));
+        assertThat(redisStore.findRedisRevocationMarker("tr-01", "drv-redis-1", "CHARGING_AUTHORISATION"))
+                .isPresent()
+                .get()
+                .satisfies(m -> {
+                    assertThat(m.grantId()).isEqualTo(grantId);
+                    assertThat(m.version()).isEqualTo(2L);
+                    assertThat(m.revokedAt()).isEqualTo(now);
+                });
+
+        // Malformed Redis revocation marker fails closed.
+        redisKv.put("evpnc:revoked:tr-01:drv-bad:CHARGING_AUTHORISATION", "corrupt-marker");
+        assertThatThrownBy(() -> redisStore.findRedisRevocationMarker(
+                "tr-01", "drv-bad", "CHARGING_AUTHORISATION"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Malformed");
+
+        // Malformed Redis idempotency values return empty safely.
+        redisKv.put("evpnc:idem:bad1", "no-pipes");
+        redisKv.put("evpnc:idem:bad2", "12345|only-one-pipe");
+        assertThat(redisStore.findCommandIdempotency("bad1", now)).isEmpty();
+        assertThat(redisStore.findCommandIdempotency("bad2", now)).isEmpty();
+
+        // Postgres idempotency save + query + SQL error propagation.
+        List<String> idemSql = new ArrayList<>();
+        Connection pgIdemConn = stubPostgresIdempotencyConn(idemSql, "fp-pg", "{\"ok\":true}", now.plusSeconds(60));
+        PostgresRedisConsentStore pgOnlyStore = new PostgresRedisConsentStore(
+                readModel, "jdbc:postgresql://db-host:5432/test", false, () -> pgIdemConn, null);
+        assertThat(pgOnlyStore.tryAcquireIdempotencyLock("k-pg", "tok", 1000L)).isTrue();
+        pgOnlyStore.releaseIdempotencyLock("k-pg", "tok");
+        pgOnlyStore.saveCommandIdempotency("k-pg", "tr-01", "fp-pg", "{\"ok\":true}", now.plusSeconds(60), now);
+        assertThat(pgOnlyStore.findCommandIdempotency("k-pg", now))
+                .isPresent()
+                .get()
+                .extracting(PostgresRedisConsentStore.StoredIdempotencyRecord::fingerprint)
+                .isEqualTo("fp-pg");
+
+        PostgresRedisConsentStore pgFail = new PostgresRedisConsentStore(
+                readModel, "jdbc:postgresql://db-host:5432/test", false,
+                () -> {
+                    throw new SQLException("pg down");
+                }, null);
+        assertThatThrownBy(() -> pgFail.findCommandIdempotency("k-pg", now))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> pgFail.saveCommandIdempotency(
+                "k-pg", "tr-01", "fp", "{}", now.plusSeconds(60), now))
+                .isInstanceOf(IllegalStateException.class);
+        redisStore.close();
+
+        // CommandIdempotencyCache 5-arg ctor, disabled mode, TTL expiry, and lock contention (in-flight).
+        java.util.concurrent.atomic.AtomicReference<Instant> clockRef =
+                new java.util.concurrent.atomic.AtomicReference<>(now);
+        Clock mutableClock = new Clock() {
+            @Override
+            public java.time.ZoneOffset getZone() {
+                return java.time.ZoneOffset.UTC;
+            }
+
+            @Override
+            public Clock withZone(java.time.ZoneId zone) {
+                return this;
+            }
+
+            @Override
+            public Instant instant() {
+                return clockRef.get();
+            }
+        };
+        CommandIdempotencyCache disabledCache = new CommandIdempotencyCache(
+                false, 10, 60L, mutableClock, new SimpleMeterRegistry());
+        assertThat(disabledCache.isEnabled()).isFalse();
+        assertThat(disabledCache.execute("op", "tr-01", "k", "fp", () -> Map.of("v", 1)))
+                .containsEntry("v", 1);
+
+        CommandIdempotencyCache localTtlCache = new CommandIdempotencyCache(
+                true, 2, 10L, mutableClock, new SimpleMeterRegistry());
+        assertThat(localTtlCache.isEnabled()).isTrue();
+        AtomicInteger runs = new AtomicInteger();
+        localTtlCache.execute("op", "tr-01", "k-exp", "fp", () -> Map.of("n", runs.incrementAndGet()));
+        clockRef.set(now.plusSeconds(20));
+        assertThat(localTtlCache.execute("op", "tr-01", "k-exp", "fp",
+                () -> Map.of("n", runs.incrementAndGet()))).containsEntry("n", 2);
+
+        PostgresRedisConsentStore contendedStore = new PostgresRedisConsentStore(
+                readModel, "jdbc:postgresql://db-host:5432/test", false, () -> pgIdemConn, null) {
+            @Override
+            public boolean tryAcquireIdempotencyLock(String cacheKey, String lockToken, long ttlMs) {
+                return false;
+            }
+
+            @Override
+            public java.util.Optional<StoredIdempotencyRecord> findCommandIdempotency(
+                    String cacheKey, Instant checkNow) {
+                return java.util.Optional.empty();
+            }
+        };
+        CommandIdempotencyCache contendedCache = new CommandIdempotencyCache(
+                true, 10, 60L, mutableClock, new SimpleMeterRegistry(),
+                contendedStore, new tools.jackson.databind.ObjectMapper());
+        assertThatThrownBy(() -> contendedCache.execute("op", "tr-01", "k-lock", "fp", Map::of))
+                .isInstanceOf(com.evpnc.consent.decision.api.DecisionApiException.class)
+                .hasMessageContaining("in flight");
+    }
+
+    private static Connection stubPostgresIdempotencyConn(
+            List<String> executedSql,
+            String fp,
+            String json,
+            Instant expiresAt) {
+        AtomicInteger rows = new AtomicInteger(0);
+        ResultSet rs = (ResultSet) Proxy.newProxyInstance(
+                PostgresRedisConsentStoreTest.class.getClassLoader(),
+                new Class<?>[] {ResultSet.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "next" -> rows.getAndIncrement() == 0;
+                    case "getString" -> "fingerprint".equals(String.valueOf(args[0])) ? fp : json;
+                    case "getTimestamp" -> Timestamp.from(expiresAt);
+                    case "close" -> null;
+                    default -> defaultReturn(method.getReturnType());
+                });
+        PreparedStatement ps = (PreparedStatement) Proxy.newProxyInstance(
+                PostgresRedisConsentStoreTest.class.getClassLoader(),
+                new Class<?>[] {PreparedStatement.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "executeUpdate" -> 1;
+                    case "executeQuery" -> rs;
+                    case "close" -> null;
+                    default -> defaultReturn(method.getReturnType());
+                });
+        return (Connection) Proxy.newProxyInstance(
+                PostgresRedisConsentStoreTest.class.getClassLoader(),
+                new Class<?>[] {Connection.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "prepareStatement" -> {
+                        executedSql.add(String.valueOf(args[0]));
+                        yield ps;
+                    }
+                    case "close" -> null;
+                    default -> defaultReturn(method.getReturnType());
+                });
+    }
+
     private static Connection stubIdempotencyConn(
             java.util.Map<String, PostgresRedisConsentStore.StoredIdempotencyRecord> dbRows) {
         return stubConnection(new ArrayList<>(), UUID.randomUUID(), UUID.randomUUID(), Instant.now());

@@ -3,16 +3,24 @@ package com.evpnc.consent.decision.fapi2;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.evpnc.consent.decision.web.PublicOriginResolver;
 import com.nimbusds.jose.crypto.ECDSAVerifier;
 import com.nimbusds.jose.jwk.ECKey;
 import com.nimbusds.jose.jwk.JWKSet;
 import com.nimbusds.jwt.SignedJWT;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -20,8 +28,10 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
+import org.yaml.snakeyaml.Yaml;
 import tools.jackson.databind.ObjectMapper;
 
 /**
@@ -201,6 +211,103 @@ class MockMobilityConsentControllerIntegrationTest {
                         .content(differentParPayload))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value("IDEMPOTENCY_KEY_CONFLICT"));
+    }
+
+    @Test
+    void discoveryHeadersNonStringRejectionAndDisabledControllerFailClosed() throws Exception {
+        mockMvc.perform(get("/.well-known/fapi2-mobility-consent-configuration"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.grant_types_supported").isArray())
+                .andExpect(jsonPath("$.token_endpoint_auth_methods_supported").isArray())
+                .andExpect(jsonPath("$.consent_version").value("v0.2"));
+
+        mockMvc.perform(get("/fapi2/jwks.json"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.keys[0].d").doesNotExist());
+
+        // Non-string JSON field must fail closed with 400 INVALID_REQUEST rather than String.valueOf coercion.
+        String nonStringScope = """
+                {
+                  "client_id": "tr-emsp-01",
+                  "redirect_uri": "https://emsp.example.test/cb",
+                  "scope": ["mobility:consent:v0.2"],
+                  "code_challenge": "%s",
+                  "code_challenge_method": "S256",
+                  "driver_ref": "drv_con21_type",
+                  "hub_id": "hubject"
+                }
+                """.formatted(sha256Base64Url(VERIFIER));
+        mockMvc.perform(post("/fapi2/par")
+                        .header(MTLS_HEADER, THUMBPRINT)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(nonStringScope))
+                .andExpect(status().isBadRequest())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+
+        // SSF POST and GET responses must emit Cache-Control: no-store.
+        String ssfPayload = """
+                {
+                  "event_type": "https://schemas.evpnc.org/ssf/event-type/consent-granted",
+                  "driver_ref": "drv_con21_hdr",
+                  "hub_id": "hubject",
+                  "consent_id": "cns-con21-hdr"
+                }
+                """;
+        mockMvc.perform(post("/fapi2/ssf/events")
+                        .header(MTLS_HEADER, THUMBPRINT)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(ssfPayload))
+                .andExpect(status().isAccepted())
+                .andExpect(header().string("Cache-Control", "no-store"));
+
+        mockMvc.perform(get("/fapi2/ssf/events").param("driver_ref", "drv_con21_hdr"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.events.length()").value(1));
+
+        // Disabled service controller endpoints return fail-closed 404.
+        Clock fixedClock = Clock.fixed(Instant.parse("2026-12-30T18:00:00Z"), ZoneOffset.UTC);
+        MockMobilityConsentService disabledSvc = new MockMobilityConsentService(
+                false, "production", "https://prod.example.com", 90L, 300L, 100, 100, fixedClock);
+        MockMobilityConsentController disabledCtrl = new MockMobilityConsentController(
+                disabledSvc, new PublicOriginResolver("https://prod.example.com"), fixedClock);
+        MockHttpServletRequest req = new MockHttpServletRequest("GET", "/fapi2/jwks.json");
+        assertThat(disabledCtrl.fapi2Discovery(req).getStatusCode().value()).isEqualTo(404);
+        assertThat(disabledCtrl.ssfDiscovery(req).getStatusCode().value()).isEqualTo(404);
+        assertThat(disabledCtrl.jwks().getStatusCode().value()).isEqualTo(404);
+        assertThat(disabledCtrl.listSsfEvents(null, null).getStatusCode().value()).isEqualTo(404);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void openApiManifestRegressionManifestAndEnvExampleHaveFullFapi2Parity() throws Exception {
+        Map<String, Object> openApi = new Yaml().load(
+                Files.readString(Path.of("openapi/consent-decision-v1.yaml"), StandardCharsets.UTF_8));
+        Map<String, Object> paths = (Map<String, Object>) openApi.get("paths");
+        for (String expectedPath : List.of(
+                "/.well-known/fapi2-mobility-consent-configuration",
+                "/.well-known/ssf-configuration",
+                "/fapi2/jwks.json",
+                "/fapi2/par",
+                "/fapi2/token",
+                "/fapi2/ssf/events")) {
+            assertThat(paths).as("OpenAPI must document FAPI 2.0 endpoint %s", expectedPath)
+                    .containsKey(expectedPath);
+        }
+
+        Map<String, Object> manifest = new Yaml().load(
+                Files.readString(Path.of("api-manifest.yaml"), StandardCharsets.UTF_8));
+        Map<String, Object> metadata = (Map<String, Object>) manifest.get("metadata");
+        assertThat((List<String>) metadata.get("cards")).contains("CON-21", "CON-95");
+
+        String mvp4 = Files.readString(Path.of("regression/MVP-4.manifest"), StandardCharsets.UTF_8);
+        assertThat(mvp4).contains("MockMobilityConsentServiceTest | PASS");
+        assertThat(mvp4).contains("MockMobilityConsentControllerIntegrationTest | PASS");
+
+        String envExample = Files.readString(Path.of(".env.example"), StandardCharsets.UTF_8);
+        assertThat(envExample).contains("FAPI2_MOCK_ENABLED=");
+        assertThat(envExample).contains("FAPI2_MOCK_PAR_TTL_SECONDS=");
     }
 
     private static String sha256Base64Url(String verifier) throws Exception {

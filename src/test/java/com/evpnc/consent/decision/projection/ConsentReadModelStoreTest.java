@@ -80,5 +80,28 @@ class ConsentReadModelStoreTest {
         assertThat(cache.size()).isEqualTo(1);
         cache.invalidateDriver("TR-EV", "drv_2");
         assertThat(cache.size()).isZero();
+
+        // Stale safeguard version is ignored, blank queries fail closed, and helper predicates cover edge cases.
+        com.evpnc.consent.decision.model.SafeguardProjection sgActive =
+                new com.evpnc.consent.decision.model.SafeguardProjection(
+                        sgHubject, "tr-ev", 2L, "hubject", "DE", "SCC",
+                        com.evpnc.consent.decision.model.SafeguardStatus.SUSPENDED, "REF-2",
+                        now.minusSeconds(60), now.plusSeconds(3600), now);
+        store.upsertSafeguard(sgActive);
+        com.evpnc.consent.decision.model.SafeguardProjection sgOlder =
+                new com.evpnc.consent.decision.model.SafeguardProjection(
+                        sgHubject, "tr-ev", 1L, "hubject", "DE", "SCC",
+                        com.evpnc.consent.decision.model.SafeguardStatus.ACTIVE, "REF-1",
+                        now.minusSeconds(60), now.plusSeconds(3600), now);
+        assertThat(store.upsertSafeguard(sgOlder).version()).isEqualTo(2L);
+        assertThat(store.findSafeguard("tr-ev", "hubject", null)).isPresent();
+        assertThat(store.findSafeguard(" ", "hubject", null)).isEmpty();
+        assertThat(store.findSafeguard("tr-ev", "unknown-hub", null)).isEmpty();
+        assertThat(store.findLatestGrant("", "drv_2", "hubject", "P")).isEmpty();
+        assertThat(store.findLatestRevocationForDriverPurpose("", "drv_2", "P")).isEmpty();
+        assertThat(store.isSupersededByRevocation(null)).isFalse();
+        assertThat(ConsentReadModelStore.isGrantSuperseded(null, gHubject, now)).isTrue();
+        assertThat(store.hasOtherActivePurposeGrant(" ", "drv_2", "hubject", "P")).isFalse();
+        assertThat(store.hasOtherActivePurposeGrant("tr-ev", "drv_2", "gireve", "OTHER_P")).isFalse();
     }
 }
