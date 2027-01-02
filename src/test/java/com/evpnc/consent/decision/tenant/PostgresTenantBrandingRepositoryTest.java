@@ -114,6 +114,19 @@ class PostgresTenantBrandingRepositoryTest {
         assertThatThrownBy(() -> new PostgresTenantBrandingRepository("jdbc:mysql://db-host:3306/evpnc", "u", "p"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("jdbc:postgresql:");
+
+        com.zaxxer.hikari.HikariConfig cfg = PostgresTenantBrandingRepository.buildHikariConfig(
+                "jdbc:postgresql://db-host:5432/evpnc_consent", "evpnc", "secret");
+        assertThat(cfg.getJdbcUrl()).isEqualTo("jdbc:postgresql://db-host:5432/evpnc_consent");
+        assertThat(cfg.getUsername()).isEqualTo("evpnc");
+        assertThat(cfg.getPoolName()).isEqualTo("con-decision-tenant-branding-hikari");
+        assertThat(cfg.getMaximumPoolSize()).isEqualTo(6);
+        assertThat(cfg.getDataSourceProperties().getProperty("prepareThreshold")).isEqualTo("0");
+
+        com.zaxxer.hikari.HikariConfig nullCredsCfg = PostgresTenantBrandingRepository.buildHikariConfig(
+                "jdbc:postgresql://db-host:5432/evpnc_consent", null, null);
+        assertThat(nullCredsCfg.getUsername()).isEmpty();
+        assertThat(nullCredsCfg.getPassword()).isEmpty();
     }
 
     @Test
@@ -223,6 +236,22 @@ class PostgresTenantBrandingRepositoryTest {
         assertThatThrownBy(() -> controller.getBranding("emsp-alpha", " "))
                 .isInstanceOf(DecisionApiException.class)
                 .satisfies(ex -> assertThat(((DecisionApiException) ex).status()).isEqualTo(HttpStatus.BAD_REQUEST));
+
+        assertThat(TenantPortalController.escapeHtml("<script>&\"'</script>"))
+                .isEqualTo("&lt;script&gt;&amp;&quot;&#39;&lt;/script&gt;");
+        assertThat(TenantPortalController.escapeHtml(null)).isEmpty();
+
+        // Cover RFC 9457 DecisionExceptionHandler edge handlers (IllegalArgumentException, unexpected error).
+        com.evpnc.consent.decision.api.DecisionExceptionHandler handler =
+                new com.evpnc.consent.decision.api.DecisionExceptionHandler(java.time.Clock.systemUTC());
+        org.springframework.mock.web.MockHttpServletRequest req =
+                new org.springframework.mock.web.MockHttpServletRequest("GET", "/v1/tenants/emsp-alpha/branding");
+        assertThat(handler.handleIllegalArgument(new IllegalArgumentException("bad arg"), req)
+                .getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(handler.handleIllegalArgument(new IllegalArgumentException(" "), req)
+                .getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(handler.handleUnexpected(new RuntimeException("boom"), req)
+                .getStatusCode()).isEqualTo(HttpStatus.INTERNAL_SERVER_ERROR);
     }
 
     private static Connection stubConnection(

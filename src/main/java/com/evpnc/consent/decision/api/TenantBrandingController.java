@@ -15,6 +15,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.http.CacheControl;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -28,8 +30,8 @@ import org.springframework.web.bind.annotation.RestController;
 
 /**
  * Multi-tenant isolation and per-eMSP branding API ({@code CON-20}, {@code CON-93},
- * {@code RC-TEN-001}, {@code RC-TEN-002}). Enforces strict tenant boundary checks on all branding
- * and grant queries.
+ * {@code CON-94}, {@code RC-TEN-001}, {@code RC-TEN-002}). Enforces strict tenant boundary checks
+ * and {@code Cache-Control: no-store} on all branding and grant queries.
  */
 @RestController
 @RequestMapping("/v1/tenants")
@@ -40,6 +42,7 @@ public class TenantBrandingController {
     public static final String METRIC_GRANTS_LIST = "evpnc.tenant.grants.list";
     public static final String METRIC_TENANT_MISMATCH = "evpnc.tenant.isolation.mismatch";
     private static final String HEADER_IDEMPOTENCY_KEY = "Idempotency-Key";
+    private static final String VARY_TENANT_AUTH = "Authorization, X-Tenant-Id";
 
     private final TenantBrandingStore brandingStore;
     private final PostgresRedisConsentStore consentStore;
@@ -102,6 +105,8 @@ public class TenantBrandingController {
                         CODE_TENANT_BRANDING_NOT_FOUND,
                         "Branding not configured for tenant: " + normalizedTenant));
         return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .header(HttpHeaders.VARY, VARY_TENANT_AUTH)
                 .header(DecisionController.HEADER_TENANT_ID, normalizedTenant)
                 .body(toBody(branding));
     }
@@ -119,6 +124,8 @@ public class TenantBrandingController {
         body.put("tenantId", normalizedTenant);
         body.put("grants", grants);
         return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .header(HttpHeaders.VARY, VARY_TENANT_AUTH)
                 .header(DecisionController.HEADER_TENANT_ID, normalizedTenant)
                 .body(body);
     }
@@ -138,6 +145,8 @@ public class TenantBrandingController {
                 () -> toBody(brandingStore.upsert(normalizedTenant, request, clock.instant())));
         upsertCounter.increment();
         return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .header(HttpHeaders.VARY, VARY_TENANT_AUTH)
                 .header(DecisionController.HEADER_TENANT_ID, normalizedTenant)
                 .body(body);
     }

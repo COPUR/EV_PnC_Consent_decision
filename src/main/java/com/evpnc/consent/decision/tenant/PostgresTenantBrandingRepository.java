@@ -37,10 +37,10 @@ public class PostgresTenantBrandingRepository implements TenantBrandingRepositor
     private static final String[] DDL = {
         "SELECT pg_advisory_xact_lock(748291046)",
         "CREATE TABLE IF NOT EXISTS public.tenant_branding ("
-                + "tenant_id VARCHAR(64) PRIMARY KEY, "
+                + "tenant_id VARCHAR(64) PRIMARY KEY CHECK (char_length(tenant_id) >= 2), "
                 + "display_name VARCHAR(120) NOT NULL, "
-                + "primary_color CHAR(7) NOT NULL, "
-                + "accent_color CHAR(7) NOT NULL, "
+                + "primary_color CHAR(7) NOT NULL CHECK (primary_color ~ '^#[0-9A-F]{6}$'), "
+                + "accent_color CHAR(7) NOT NULL CHECK (accent_color ~ '^#[0-9A-F]{6}$'), "
                 + "logo_url VARCHAR(512) NOT NULL, "
                 + "support_email VARCHAR(254) NOT NULL, "
                 + "legal_notice_url VARCHAR(512), "
@@ -81,19 +81,28 @@ public class PostgresTenantBrandingRepository implements TenantBrandingRepositor
     private final ConnectionSupplier connectionSupplier;
 
     public PostgresTenantBrandingRepository(String url, String user, String pass) {
+        this.managedDataSource = new HikariDataSource(buildHikariConfig(url, user, pass));
+        this.connectionSupplier = this.managedDataSource::getConnection;
+    }
+
+    static HikariConfig buildHikariConfig(String url, String user, String pass) {
         if (url == null || url.isBlank()) {
             throw new IllegalStateException("DATABASE_URL is required for PostgreSQL tenant branding");
         }
+        String trimmedUrl = url.trim();
+        if (!trimmedUrl.startsWith("jdbc:postgresql:")) {
+            throw new IllegalArgumentException("DATABASE_URL must use jdbc:postgresql: scheme");
+        }
         HikariConfig cfg = new HikariConfig();
-        cfg.setJdbcUrl(url.trim());
+        cfg.setJdbcUrl(trimmedUrl);
         cfg.setUsername(user == null ? "" : user.trim());
         cfg.setPassword(pass == null ? "" : pass);
         cfg.setMaximumPoolSize(6);
         cfg.setMinimumIdle(1);
         cfg.setConnectionTimeout(5000L);
         cfg.setPoolName("con-decision-tenant-branding-hikari");
-        this.managedDataSource = new HikariDataSource(cfg);
-        this.connectionSupplier = this.managedDataSource::getConnection;
+        cfg.addDataSourceProperty("prepareThreshold", "0");
+        return cfg;
     }
 
     PostgresTenantBrandingRepository(ConnectionSupplier connectionSupplier) {

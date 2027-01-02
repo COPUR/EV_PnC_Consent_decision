@@ -351,7 +351,12 @@ public class PostgresRedisConsentStore {
                 List<GrantRecord> rows = new java.util.ArrayList<>();
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
-                        rows.add(mapGrantRecord(rs));
+                        GrantRecord record = mapGrantRecord(rs);
+                        if (!normalizedTenant.equals(record.projection().tenantId())) {
+                            throw new IllegalStateException(
+                                    "Cross-tenant grant row returned from PostgreSQL for tenant: " + normalizedTenant);
+                        }
+                        rows.add(record);
                     }
                 }
                 return List.copyOf(rows);

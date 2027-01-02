@@ -8,6 +8,7 @@ import com.evpnc.consent.decision.tenant.TenantBrandingStore;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -31,8 +32,9 @@ public class TenantPortalController {
 
     public static final String CODE_PORTAL_DISABLED = "TENANT_PORTAL_DISABLED";
     public static final String METRIC_PORTAL_RENDER = "evpnc.tenant.portal.render";
-    private static final String CSP_POLICY =
-            "default-src 'none'; style-src 'unsafe-inline'; img-src https:; frame-ancestors 'none'";
+    private static final MediaType TEXT_HTML_UTF8 = new MediaType(MediaType.TEXT_HTML, StandardCharsets.UTF_8);
+    private static final String CSP_POLICY = "default-src 'none'; style-src 'unsafe-inline'; img-src https:; "
+            + "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
     private final TenantBrandingStore brandingStore;
     private final boolean portalEnabled;
@@ -63,7 +65,7 @@ public class TenantPortalController {
                 .register(registry);
     }
 
-    @GetMapping(value = "/portal/{tenantId}", produces = MediaType.TEXT_HTML_VALUE)
+    @GetMapping("/portal/{tenantId}")
     @ResponseBody
     public ResponseEntity<String> renderTenantPortal(@PathVariable String tenantId) {
         if (!portalEnabled) {
@@ -87,7 +89,7 @@ public class TenantPortalController {
                 .header("Referrer-Policy", "no-referrer")
                 .header("X-Frame-Options", "DENY")
                 .header(DecisionController.HEADER_TENANT_ID, normalizedTenant)
-                .contentType(MediaType.TEXT_HTML)
+                .contentType(TEXT_HTML_UTF8)
                 .body(html);
     }
 
@@ -125,7 +127,10 @@ public class TenantPortalController {
                 + "</html>\n";
     }
 
-    private static String escapeHtml(String input) {
+    public static String escapeHtml(String input) {
+        if (input == null) {
+            return "";
+        }
         StringBuilder out = new StringBuilder(input.length());
         for (int i = 0; i < input.length(); i++) {
             char ch = input.charAt(i);

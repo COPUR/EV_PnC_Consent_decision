@@ -281,7 +281,12 @@ class RedisL2DecisionCacheTest {
         edgeL2.invalidateDriverPurposes(TENANT, DRIVER, Arrays.asList(null, " "));
         edgeL2.invalidateGrant(null);
         edgeL2.put(allow, () -> false);
+        edgeL2.put(allow, null);
         edgeL2.put(null, () -> true);
+        edgeL2.onInvalidationMessage("{\"originNodeId\":\"other\",\"scope\":\"DRIVER_HUB\","
+                + "\"tenantId\":\"" + TENANT + "\",\"driverHash\":\"abc\",\"hubId\":\"" + HUB + "\"}");
+        edgeL2.onInvalidationMessage("{\"originNodeId\":\"other\",\"scope\":\"DRIVER_PURPOSES\","
+                + "\"tenantId\":\"" + TENANT + "\",\"driverHash\":\"abc\",\"purposes\":[\"" + PURPOSE + "\", \" \"]}");
 
         // Cover failing-backend error branches across invalidations and close.
         failingL2.invalidateDriverPurposes(TENANT, DRIVER, List.of(PURPOSE));

@@ -140,6 +140,8 @@ paths:
           description: Insufficient scope (`consent:tenants:write`) or cross-tenant mismatch (`TENANT_MISMATCH`)
         '409':
           description: Idempotency-Key reused with conflicting payload (`IDEMPOTENCY_KEY_CONFLICT`)
+        '503':
+          description: Bounded branding store capacity exceeded (`TENANT_BRANDING_CAPACITY_EXCEEDED`)
     post:
       operationId: createOrUpdateTenantBranding
       summary: Provision or update per-eMSP tenant portal branding via POST (CON-20, RC-TEN-002)
@@ -168,6 +170,8 @@ paths:
           description: Insufficient scope (`consent:tenants:write`) or cross-tenant mismatch (`TENANT_MISMATCH`)
         '409':
           description: Idempotency-Key reused with conflicting payload (`IDEMPOTENCY_KEY_CONFLICT`)
+        '503':
+          description: Bounded branding store capacity exceeded (`TENANT_BRANDING_CAPACITY_EXCEEDED`)
     get:
       operationId: getTenantBranding
       summary: Retrieve tenant-scoped per-eMSP branding configuration (CON-20, RC-TEN-002)
@@ -181,6 +185,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/TenantBrandingResponse'
+        '400':
+          description: Invalid tenant ID or missing/blank X-Tenant-Id header (RFC 9457 ProblemDetails)
         '401':
           description: Missing or invalid OAuth2 Bearer JWT
         '403':
@@ -201,6 +207,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/TenantGrantsResponse'
+        '400':
+          description: Invalid tenant ID or missing/blank X-Tenant-Id header (RFC 9457 ProblemDetails)
         '401':
           description: Missing or invalid OAuth2 Bearer JWT
         '403':

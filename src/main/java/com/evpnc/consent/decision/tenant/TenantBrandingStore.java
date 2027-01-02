@@ -26,7 +26,9 @@ public class TenantBrandingStore {
     private static final Pattern TENANT_ID_PATTERN = Pattern.compile("^[a-z0-9][a-z0-9-]{1,62}$");
     private static final Pattern HEX_COLOR_PATTERN = Pattern.compile("^#[0-9A-Fa-f]{6}$");
     private static final Pattern EMAIL_PATTERN = Pattern.compile(
-            "^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*\\.[A-Za-z]{2,}$");
+            "^[A-Za-z0-9](?:[A-Za-z0-9._%+-]*[A-Za-z0-9])?"
+                    + "@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+                    + "(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\\.[A-Za-z]{2,}$");
 
     private final TenantBrandingRepository repository;
 
@@ -71,6 +73,9 @@ public class TenantBrandingStore {
             return Optional.empty();
         }
         String normalized = rawTenantId.trim().toLowerCase(Locale.ROOT);
+        if (!TENANT_ID_PATTERN.matcher(normalized).matches()) {
+            return Optional.empty();
+        }
         return repository.findByTenantId(normalized);
     }
 
@@ -126,8 +131,10 @@ public class TenantBrandingStore {
             return null;
         }
         String trimmed = value.trim();
-        if (trimmed.length() > MAX_URL_LENGTH || containsControlChar(trimmed)) {
-            throw invalidBranding(field + " exceeds maximum length or contains control characters");
+        if (trimmed.length() > MAX_URL_LENGTH
+                || containsControlChar(trimmed)
+                || trimmed.indexOf('\\') >= 0) {
+            throw invalidBranding(field + " exceeds maximum length or contains disallowed characters");
         }
         URI uri;
         try {
@@ -135,13 +142,28 @@ public class TenantBrandingStore {
         } catch (IllegalArgumentException ex) {
             throw invalidBranding(field + " is not a valid URI");
         }
+        String host = uri.getHost();
         if (!"https".equalsIgnoreCase(uri.getScheme())
-                || uri.getHost() == null
-                || uri.getHost().isBlank()
-                || uri.getUserInfo() != null) {
-            throw invalidBranding(field + " must be an absolute https:// URL without embedded credentials");
+                || host == null
+                || host.isBlank()
+                || uri.getRawUserInfo() != null
+                || isDisallowedUrlHost(host)) {
+            throw invalidBranding(
+                    field + " must be a public https:// URL without embedded credentials or internal hosts");
         }
         return trimmed;
+    }
+
+    private static boolean isDisallowedUrlHost(String rawHost) {
+        String host = rawHost.trim().toLowerCase(Locale.ROOT);
+        // 12f-allow: loopback/metadata host rejection for tenant branding URL validation
+        if ("localhost".equals(host) || host.endsWith(".localhost")
+                || "0.0.0.0".equals(host) || "::1".equals(host) || "[::1]".equals(host)
+                || host.startsWith("127.") || host.startsWith("169.254.")
+                || host.startsWith("[fe80:") || host.startsWith("fe80:")) {
+            return true;
+        }
+        return !host.contains(".");
     }
 
     private static String validateEmail(String value) {
