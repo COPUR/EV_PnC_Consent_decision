@@ -111,6 +111,77 @@ paths:
           description: Session authorization result (`CAPTURED`, `CAP_EXCEEDED`, or `DENIED`)
         '409':
           description: Idempotency-Key reused with conflicting payload (`IDEMPOTENCY_KEY_CONFLICT`)
+  /v1/pilot/comprehension-tests:
+    post:
+      operationId: recordPilotComprehensionTest
+      summary: Score and persist a CON-19 pilot readiness driver consent comprehension test run (T-RC-16)
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ComprehensionTestRequest'
+      responses:
+        '201':
+          description: Comprehension test run persisted (append-only T-RC-16 compliance evidence)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ComprehensionTestResult'
+        '400':
+          description: Validation error (RFC 9457 ProblemDetails; zero partial state written)
+        '401':
+          description: Missing or invalid OAuth2 Bearer JWT
+        '403':
+          description: Insufficient scope (`consent:grants:write`) or tenant mismatch
+        '409':
+          description: Idempotency-Key reused with conflicting payload (`IDEMPOTENCY_KEY_CONFLICT`)
+    get:
+      operationId: listPilotComprehensionTests
+      summary: List persisted T-RC-16 pilot comprehension test runs for the authenticated tenant
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+      responses:
+        '200':
+          description: Tenant-scoped comprehension test runs ordered chronologically
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ComprehensionTestResult'
+        '401':
+          description: Missing or invalid OAuth2 Bearer JWT
+        '403':
+          description: Insufficient scope (`consent:receipts:read`) or tenant mismatch
+  /v1/pilot/comprehension-tests/{runId}:
+    get:
+      operationId: getPilotComprehensionTest
+      summary: Retrieve a persisted T-RC-16 pilot comprehension test run by runId
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - name: runId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Persisted comprehension test run result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ComprehensionTestResult'
+        '400':
+          description: Validation error (RFC 9457 ProblemDetails; invalid runId UUID or tenant header)
+        '401':
+          description: Missing or invalid OAuth2 Bearer JWT
+        '403':
+          description: Insufficient scope (`consent:receipts:read`) or cross-tenant lookup rejected
+        '404':
+          description: Comprehension test run not found
 components:
   securitySchemes:
     bearerJwt:
@@ -165,3 +236,75 @@ components:
         safeguardId: { type: string, format: uuid, nullable: true }
         evaluatedAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
+    ComprehensionQuestionCategory:
+      type: string
+      enum: [DATA_SHARED, RECIPIENT_PARTY, REVOCATION_RIGHTS, PURPOSE_LIMITATION]
+    ComprehensionGateStatus:
+      type: string
+      enum: [PASSED, FAILED]
+    DriverComprehensionAnswer:
+      type: object
+      required: [questionId, category, correct]
+      properties:
+        questionId: { type: string }
+        category:
+          $ref: '#/components/schemas/ComprehensionQuestionCategory'
+        correct: { type: boolean }
+    DriverComprehensionSubmission:
+      type: object
+      required: [driverRef, answers]
+      properties:
+        driverRef: { type: string, maxLength: 128 }
+        answers:
+          type: array
+          minItems: 2
+          items:
+            $ref: '#/components/schemas/DriverComprehensionAnswer'
+    ComprehensionTestRequest:
+      type: object
+      required: [cohortId, noticeVersion, submissions]
+      properties:
+        cohortId: { type: string, maxLength: 128 }
+        noticeVersion: { type: string, maxLength: 64 }
+        submissions:
+          type: array
+          minItems: 20
+          items:
+            $ref: '#/components/schemas/DriverComprehensionSubmission'
+    ComprehensionTestResult:
+      type: object
+      required:
+        - runId
+        - tenantId
+        - cohortId
+        - noticeVersion
+        - evidenceCode
+        - workflowId
+        - driverCount
+        - totalQuestions
+        - correctAnswers
+        - accuracyPercent
+        - dataSharedAccuracyPercent
+        - recipientPartyAccuracyPercent
+        - requiredThresholdPercent
+        - requiredMinDrivers
+        - gateStatus
+        - recordedAt
+      properties:
+        runId: { type: string, format: uuid }
+        tenantId: { type: string, maxLength: 64 }
+        cohortId: { type: string, maxLength: 128 }
+        noticeVersion: { type: string, maxLength: 64 }
+        evidenceCode: { type: string, const: T-RC-16 }
+        workflowId: { type: string }
+        driverCount: { type: integer }
+        totalQuestions: { type: integer }
+        correctAnswers: { type: integer }
+        accuracyPercent: { type: number, format: double }
+        dataSharedAccuracyPercent: { type: number, format: double }
+        recipientPartyAccuracyPercent: { type: number, format: double }
+        requiredThresholdPercent: { type: number, format: double }
+        requiredMinDrivers: { type: integer }
+        gateStatus:
+          $ref: '#/components/schemas/ComprehensionGateStatus'
+        recordedAt: { type: string, format: date-time }

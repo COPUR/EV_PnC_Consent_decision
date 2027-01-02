@@ -12,6 +12,11 @@ import com.evpnc.consent.decision.outbox.OutboxRelayService;
 import com.evpnc.consent.decision.outbox.OutboxRepository;
 import com.evpnc.consent.decision.outbox.PostgresOutboxRepository;
 import com.evpnc.consent.decision.persistence.PostgresRedisConsentStore;
+import com.evpnc.consent.decision.pilot.InMemoryPilotComprehensionRepository;
+import com.evpnc.consent.decision.pilot.PilotComprehensionConfig;
+import com.evpnc.consent.decision.pilot.PilotComprehensionRepository;
+import com.evpnc.consent.decision.pilot.PilotComprehensionService;
+import com.evpnc.consent.decision.pilot.PostgresPilotComprehensionRepository;
 import com.evpnc.consent.decision.projection.ConsentReadModelStore;
 import com.evpnc.consent.decision.service.ConsentDecisionService;
 import com.evpnc.consent.decision.shared.CommandIdempotencyCache;
@@ -200,5 +205,55 @@ public class DecisionConfiguration {
                 decisionClock);
         cache.attachL2(l2);
         return l2;
+    }
+
+    @Bean
+    public PilotComprehensionConfig pilotComprehensionConfig(
+            @Value("${evpnc.pilot.comprehension.min-drivers:20}") int minDrivers,
+            @Value("${evpnc.pilot.comprehension.min-accuracy-percent:80.0}") double minAccuracyPercent,
+            @Value("${evpnc.pilot.comprehension.max-stored-runs:1000}") int maxStoredRuns) {
+        return new PilotComprehensionConfig(minDrivers, minAccuracyPercent, maxStoredRuns);
+    }
+
+    @Bean(destroyMethod = "close")
+    public PilotComprehensionRepository pilotComprehensionRepository(
+            PilotComprehensionConfig config,
+            @Value("${evpnc.storage.database-url:}") String url,
+            @Value("${evpnc.storage.database-user:}") String user,
+            @Value("${evpnc.storage.database-password:}") String pass,
+            @Value("${evpnc.storage.database-required:false}") boolean required,
+            @Value("${evpnc.app.env-profile:local}") String envProfile) {
+        if (url == null || url.isBlank()) {
+            boolean prodProfile = envProfile != null
+                    && ("production".equalsIgnoreCase(envProfile.trim())
+                            || "prod".equalsIgnoreCase(envProfile.trim()));
+            if (required || prodProfile) {
+                throw new IllegalStateException(
+                        "DATABASE_URL is required for durable T-RC-16 pilot comprehension storage");
+            }
+            return new InMemoryPilotComprehensionRepository(config.maxStoredRuns());
+        }
+        PostgresPilotComprehensionRepository repo =
+                createPostgresPilotComprehensionRepository(url, user, pass);
+        repo.initializeSchema();
+        return repo;
+    }
+
+    protected PostgresPilotComprehensionRepository createPostgresPilotComprehensionRepository(
+            String url, String user, String pass) {
+        return new PostgresPilotComprehensionRepository(url, user, pass);
+    }
+
+    @Bean
+    public PilotComprehensionService pilotComprehensionService(
+            PilotComprehensionConfig config,
+            PilotComprehensionRepository repository,
+            Clock decisionClock,
+            ObjectProvider<MeterRegistry> meterRegistryProvider) {
+        return new PilotComprehensionService(
+                config,
+                repository,
+                decisionClock,
+                meterRegistryProvider.getIfAvailable(SimpleMeterRegistry::new));
     }
 }

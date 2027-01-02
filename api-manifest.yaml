@@ -10,11 +10,14 @@ metadata:
   cards:
     - CON-4
     - CON-13
+    - CON-19
     - CON-25
     - CON-26
     - CON-36
     - CON-39
     - CON-49
+    - CON-91
+    - CON-92
   externalRegistration:
     targetRepo: COPUR/Api-Souq-Plus
     mode: in-repo-manifest
