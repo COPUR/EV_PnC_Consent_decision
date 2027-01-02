@@ -151,6 +151,37 @@ class PostgresPilotComprehensionRepositoryTest {
                 .isInstanceOf(RuntimeException.class);
     }
 
+    @Test
+    void rc16DecisionConfigurationInitializesAndReturnsPostgresRepositoryWhenDatabaseUrlProvided() {
+        List<String> sqls = new ArrayList<>();
+        UUID runId = UUID.randomUUID();
+        AtomicInteger rowMode = new AtomicInteger(1);
+        AtomicBoolean failExecute = new AtomicBoolean(false);
+        AtomicBoolean rollbackCalled = new AtomicBoolean(false);
+        DecisionConfiguration cfg = new DecisionConfiguration() {
+            @Override
+            protected PostgresPilotComprehensionRepository createPostgresPilotComprehensionRepository(
+                    String url, String user, String pass) {
+                assertThat(url).isEqualTo("jdbc:postgresql://postgres:5432/evpnc_consent");
+                assertThat(user).isEqualTo("evpnc");
+                return new PostgresPilotComprehensionRepository(
+                        () -> stubConn(sqls, rowMode, failExecute, rollbackCalled, runId, NOW));
+            }
+        };
+
+        PilotComprehensionConfig pilotCfg = new PilotComprehensionConfig(20, 80.0, 100);
+        PilotComprehensionRepository repo = cfg.pilotComprehensionRepository(
+                pilotCfg, "jdbc:postgresql://postgres:5432/evpnc_consent", "evpnc", "test-pass", true, "production");
+        try {
+            assertThat(repo).isInstanceOf(PostgresPilotComprehensionRepository.class);
+            assertThat(sqls).hasSize(5);
+            assertThat(sqls.get(0)).contains("pg_advisory_xact_lock");
+            assertThat(sqls.get(4)).contains("BEFORE UPDATE OR DELETE", "BEFORE TRUNCATE");
+        } finally {
+            repo.close();
+        }
+    }
+
     private static Connection failingCleanupConn() {
         ClassLoader cl = PostgresPilotComprehensionRepositoryTest.class.getClassLoader();
         Statement failingStmt = (Statement) Proxy.newProxyInstance(

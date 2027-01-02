@@ -234,9 +234,14 @@ public class DecisionConfiguration {
             return new InMemoryPilotComprehensionRepository(config.maxStoredRuns());
         }
         PostgresPilotComprehensionRepository repo =
-                new PostgresPilotComprehensionRepository(url, user, pass);
+                createPostgresPilotComprehensionRepository(url, user, pass);
         repo.initializeSchema();
         return repo;
+    }
+
+    protected PostgresPilotComprehensionRepository createPostgresPilotComprehensionRepository(
+            String url, String user, String pass) {
+        return new PostgresPilotComprehensionRepository(url, user, pass);
     }
 
     @Bean

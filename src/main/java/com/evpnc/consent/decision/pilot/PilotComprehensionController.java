@@ -1,5 +1,6 @@
 package com.evpnc.consent.decision.pilot;
 
+import com.evpnc.consent.decision.api.DecisionApiException;
 import com.evpnc.consent.decision.api.DecisionController;
 import com.evpnc.consent.decision.shared.CommandIdempotencyCache;
 import java.net.URI;
@@ -8,6 +9,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -60,14 +62,25 @@ public class PilotComprehensionController {
     @GetMapping("/{runId}")
     public ResponseEntity<ComprehensionTestResult> getComprehensionTest(
             @RequestHeader(DecisionController.HEADER_TENANT_ID) String tenantId,
-            @PathVariable UUID runId) {
-        return ResponseEntity.ok(comprehensionService.findResult(tenantId, runId));
+            @PathVariable String runId) {
+        return ResponseEntity.ok(comprehensionService.findResult(tenantId, parseRunId(runId)));
     }
 
     @GetMapping
     public ResponseEntity<List<ComprehensionTestResult>> listComprehensionTests(
             @RequestHeader(DecisionController.HEADER_TENANT_ID) String tenantId) {
         return ResponseEntity.ok(comprehensionService.listResults(tenantId));
+    }
+
+    private static UUID parseRunId(String rawRunId) {
+        try {
+            return UUID.fromString(Objects.requireNonNullElse(rawRunId, "").trim());
+        } catch (IllegalArgumentException ex) {
+            throw new DecisionApiException(
+                    HttpStatus.BAD_REQUEST,
+                    "INVALID_RUN_ID",
+                    "runId must be a valid UUID");
+        }
     }
 
     private static Map<String, Object> toResponseMap(ComprehensionTestResult result) {
