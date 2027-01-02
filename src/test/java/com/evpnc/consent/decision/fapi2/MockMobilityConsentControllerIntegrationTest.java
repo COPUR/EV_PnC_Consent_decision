@@ -266,6 +266,50 @@ class MockMobilityConsentControllerIntegrationTest {
                 .andExpect(header().string("Cache-Control", "no-store"))
                 .andExpect(jsonPath("$.events.length()").value(1));
 
+        // Token mTLS mismatch and SSF non-string field return fail-closed RFC 9457 ProblemDetail with no-store.
+        String validPar = """
+                {
+                  "client_id": "tr-emsp-01",
+                  "redirect_uri": "https://emsp.example.test/cb",
+                  "scope": "mobility:consent:v0.2",
+                  "code_challenge": "%s",
+                  "code_challenge_method": "S256",
+                  "driver_ref": "drv_con21_hdr",
+                  "hub_id": "hubject"
+                }
+                """.formatted(sha256Base64Url(VERIFIER));
+        MvcResult parRes = mockMvc.perform(post("/fapi2/par")
+                        .header(MTLS_HEADER, THUMBPRINT)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(validPar))
+                .andExpect(status().isCreated())
+                .andReturn();
+        String uri = String.valueOf(objectMapper.readValue(
+                parRes.getResponse().getContentAsString(), Map.class).get("request_uri"));
+        String mismatchToken = """
+                {
+                  "grant_type": "urn:ietf:params:oauth:grant-type:fapi2-par-assertion",
+                  "request_uri": "%s",
+                  "client_id": "tr-emsp-01",
+                  "code_verifier": "%s"
+                }
+                """.formatted(uri, VERIFIER);
+        mockMvc.perform(post("/fapi2/token")
+                        .header(MTLS_HEADER, "different-mtls-thumbprint-0002")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mismatchToken))
+                .andExpect(status().isUnauthorized())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.code").value("MTLS_BINDING_MISMATCH"));
+
+        mockMvc.perform(post("/fapi2/ssf/events")
+                        .header(MTLS_HEADER, THUMBPRINT)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"event_type\":123,\"driver_ref\":\"drv_con21_hdr\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+
         // Disabled service controller endpoints return fail-closed 404.
         Clock fixedClock = Clock.fixed(Instant.parse("2026-12-30T18:00:00Z"), ZoneOffset.UTC);
         MockMobilityConsentService disabledSvc = new MockMobilityConsentService(
