@@ -23,14 +23,17 @@ class PilotComprehensionServiceTest {
     private static final String TENANT = "tr-evpnc-emsp-01";
 
     private SimpleMeterRegistry meterRegistry;
+    private InMemoryPilotComprehensionRepository repository;
     private PilotComprehensionService service;
 
     @BeforeEach
     void setUp() {
         meterRegistry = new SimpleMeterRegistry();
         PilotComprehensionConfig config = new PilotComprehensionConfig(20, 80.0, 100);
+        repository = new InMemoryPilotComprehensionRepository(100);
         service = new PilotComprehensionService(
                 config,
+                repository,
                 Clock.fixed(FIXED_NOW, ZoneOffset.UTC),
                 meterRegistry);
     }
@@ -201,6 +204,7 @@ class PilotComprehensionServiceTest {
     void evictsOldestRunWhenBoundedCapacityExceeded() {
         PilotComprehensionService tiny = new PilotComprehensionService(
                 new PilotComprehensionConfig(20, 80.0, 2),
+                new InMemoryPilotComprehensionRepository(2),
                 Clock.fixed(FIXED_NOW, ZoneOffset.UTC),
                 new SimpleMeterRegistry());
         tiny.recordResult(TENANT, buildCohort("c1", "v1", 20, 80));
@@ -298,6 +302,86 @@ class PilotComprehensionServiceTest {
                 });
 
         assertThat(service.listResults(TENANT)).isEmpty();
+    }
+
+    @Test
+    void rc16PersistedRunsSurviveServiceRestartAcrossSharedRepository() {
+        ComprehensionTestResult recorded = service.recordResult(
+                TENANT, buildCohort("cohort-durable", "v2.0", 20, 90));
+
+        PilotComprehensionService restarted = new PilotComprehensionService(
+                new PilotComprehensionConfig(20, 80.0, 100),
+                repository,
+                Clock.fixed(FIXED_NOW, ZoneOffset.UTC),
+                new SimpleMeterRegistry());
+
+        assertThat(restarted.findResult(TENANT, recorded.runId())).isEqualTo(recorded);
+        assertThat(restarted.listResults(TENANT)).containsExactly(recorded);
+    }
+
+    @Test
+    void rc16RejectsOverlongTenantCohortAndNoticeFieldsAndMalformedAnswers() {
+        String long65 = "a".repeat(65);
+        String long129 = "c".repeat(129);
+        assertThatThrownBy(() -> service.recordResult(long65, buildCohort("c1", "v1", 20, 80)))
+                .isInstanceOf(DecisionApiException.class)
+                .satisfies(ex -> assertThat(((DecisionApiException) ex).code())
+                        .isEqualTo("INVALID_COMPREHENSION_REQUEST"));
+        assertThatThrownBy(() -> service.recordResult(TENANT, buildCohort(long129, "v1", 20, 80)))
+                .isInstanceOf(DecisionApiException.class)
+                .satisfies(ex -> assertThat(((DecisionApiException) ex).code())
+                        .isEqualTo("INVALID_COMPREHENSION_REQUEST"));
+        assertThatThrownBy(() -> service.recordResult(TENANT, buildCohort("c1", long65, 20, 80)))
+                .isInstanceOf(DecisionApiException.class)
+                .satisfies(ex -> assertThat(((DecisionApiException) ex).code())
+                        .isEqualTo("INVALID_COMPREHENSION_REQUEST"));
+
+        List<DriverComprehensionSubmission> nullSub = new ArrayList<>();
+        nullSub.add(null);
+        for (int i = 1; i < 20; i++) {
+            nullSub.add(new DriverComprehensionSubmission(
+                    String.format("drv_%03d", i),
+                    List.of(
+                            new DriverComprehensionAnswer("q1", ComprehensionQuestionCategory.DATA_SHARED, true),
+                            new DriverComprehensionAnswer("q2", ComprehensionQuestionCategory.RECIPIENT_PARTY, true))));
+        }
+        assertThatThrownBy(() -> service.recordResult(
+                TENANT, new ComprehensionTestRequest("c-null-sub", "v1", nullSub)))
+                .isInstanceOf(DecisionApiException.class)
+                .satisfies(ex -> assertThat(((DecisionApiException) ex).code())
+                        .isEqualTo("INVALID_DRIVER_SUBMISSION"));
+
+        List<DriverComprehensionSubmission> emptyAns = new ArrayList<>();
+        emptyAns.add(new DriverComprehensionSubmission("drv_000", List.of()));
+        for (int i = 1; i < 20; i++) {
+            emptyAns.add(new DriverComprehensionSubmission(
+                    String.format("drv_%03d", i),
+                    List.of(
+                            new DriverComprehensionAnswer("q1", ComprehensionQuestionCategory.DATA_SHARED, true),
+                            new DriverComprehensionAnswer("q2", ComprehensionQuestionCategory.RECIPIENT_PARTY, true))));
+        }
+        assertThatThrownBy(() -> service.recordResult(
+                TENANT, new ComprehensionTestRequest("c-empty-ans", "v1", emptyAns)))
+                .isInstanceOf(DecisionApiException.class)
+                .satisfies(ex -> assertThat(((DecisionApiException) ex).code())
+                        .isEqualTo("INVALID_DRIVER_SUBMISSION"));
+
+        List<DriverComprehensionSubmission> blankQuestion = new ArrayList<>();
+        blankQuestion.add(new DriverComprehensionSubmission(
+                "drv_000",
+                List.of(new DriverComprehensionAnswer(" ", ComprehensionQuestionCategory.DATA_SHARED, true))));
+        for (int i = 1; i < 20; i++) {
+            blankQuestion.add(new DriverComprehensionSubmission(
+                    String.format("drv_%03d", i),
+                    List.of(
+                            new DriverComprehensionAnswer("q1", ComprehensionQuestionCategory.DATA_SHARED, true),
+                            new DriverComprehensionAnswer("q2", ComprehensionQuestionCategory.RECIPIENT_PARTY, true))));
+        }
+        assertThatThrownBy(() -> service.recordResult(
+                TENANT, new ComprehensionTestRequest("c-blank-q", "v1", blankQuestion)))
+                .isInstanceOf(DecisionApiException.class)
+                .satisfies(ex -> assertThat(((DecisionApiException) ex).code())
+                        .isEqualTo("INVALID_COMPREHENSION_ANSWER"));
     }
 
     static ComprehensionTestRequest buildCohort(

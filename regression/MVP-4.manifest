@@ -18,6 +18,7 @@ EV-J3-GHERKIN | e2e/05_ev_j3_outbox.feature (@mvp @mvp3 @EV-J3-OUTBOX @evpnc @UC
 [mvp4]
 EV-J4-CAPTURE | e2e/ev-j4-capture-journey.mjs (4/4 scenarios, e2e/mvp4.eval.sha256 locked) | PASS
 EV-J4-GHERKIN | e2e/06_ev_j4_capture.feature (@mvp @mvp4 @EV-J4-CAPTURE @evpnc @UC-EV-04 @UC-EV-05 @UC-EV-08 @UC-EV-09) | PASS
+CON-19 | features/backlog/con_19.feature (@CON-19 @kaneo-backlog @UC-EV-11 @EV-F11-03 @T-RC-16) | PASS
 
 [decision-cumulative-suites]
 SmokeTest | PASS
@@ -41,6 +42,9 @@ KafkaOutboxPublisherTest | PASS
 OutboxRelayServiceTest | PASS
 DecisionOutboxControllerTest | PASS
 AsyncDecisionAuditSinkTest | PASS
+PilotComprehensionServiceTest | PASS
+PilotComprehensionApiIntegrationTest | PASS
+PostgresPilotComprehensionRepositoryTest | PASS
 
 [registry-cumulative-suites]
 SmokeTest | PASS

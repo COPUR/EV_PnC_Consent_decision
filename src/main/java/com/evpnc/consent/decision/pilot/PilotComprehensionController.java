@@ -96,30 +96,43 @@ public class PilotComprehensionController {
             return normalizedTenant + "|null";
         }
         StringBuilder sb = new StringBuilder();
-        sb.append(normalizedTenant).append('|')
-                .append(request.cohortId()).append('|')
-                .append(request.noticeVersion()).append('|');
+        appendPart(sb, normalizedTenant);
+        appendPart(sb, request.cohortId());
+        appendPart(sb, request.noticeVersion());
         if (request.submissions() != null) {
+            sb.append(request.submissions().size()).append('|');
             for (DriverComprehensionSubmission sub : request.submissions()) {
                 if (sub == null) {
-                    sb.append("null;");
+                    sb.append("null|");
                     continue;
                 }
-                sb.append(sub.driverRef()).append(':');
+                appendPart(sb, sub.driverRef());
                 if (sub.answers() != null) {
+                    sb.append(sub.answers().size()).append('|');
                     for (DriverComprehensionAnswer ans : sub.answers()) {
                         if (ans == null) {
-                            sb.append("null,");
+                            sb.append("null|");
                         } else {
-                            sb.append(ans.questionId()).append('=')
-                                    .append(ans.category()).append('=')
-                                    .append(ans.correct()).append(',');
+                            appendPart(sb, ans.questionId());
+                            appendPart(sb, ans.category() == null ? null : ans.category().name());
+                            sb.append(ans.correct()).append('|');
                         }
                     }
+                } else {
+                    sb.append("null|");
                 }
-                sb.append(';');
             }
+        } else {
+            sb.append("null|");
         }
         return sb.toString();
+    }
+
+    private static void appendPart(StringBuilder sb, String value) {
+        if (value == null) {
+            sb.append("null|");
+            return;
+        }
+        sb.append(value.length()).append(':').append(value).append('|');
     }
 }

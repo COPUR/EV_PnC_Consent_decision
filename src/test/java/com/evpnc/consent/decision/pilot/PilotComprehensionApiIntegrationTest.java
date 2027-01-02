@@ -65,11 +65,16 @@ class PilotComprehensionApiIntegrationTest {
     @Autowired
     private PilotComprehensionService comprehensionService;
 
+    @Autowired
+    private PilotComprehensionRepository comprehensionRepository;
+
     private String bearerToken;
 
     @BeforeEach
     void setUp() {
-        comprehensionService.clear();
+        if (comprehensionRepository instanceof InMemoryPilotComprehensionRepository mem) {
+            mem.clear();
+        }
         bearerToken = localIssuerService.authenticateAndIssue(
                 "operator", "local-dev-operator-pass", TENANT, "http://localhost")
                 .orElseThrow()

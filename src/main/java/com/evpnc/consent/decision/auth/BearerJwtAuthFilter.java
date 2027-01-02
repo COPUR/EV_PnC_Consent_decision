@@ -261,13 +261,19 @@ public class BearerJwtAuthFilter extends OncePerRequestFilter {
         if (uri.contains("/sessions")) {
             return "consent:decisions:evaluate";
         }
-        if (uri.contains("/pilot/comprehension-tests") && "GET".equalsIgnoreCase(method)) {
-            return "consent:receipts:read";
-        }
-        if (uri.contains("/pilot/comprehension-tests")) {
-            return "consent:grants:write";
+        if (isPilotComprehensionPath(uri)) {
+            return "GET".equalsIgnoreCase(method)
+                    ? "consent:receipts:read"
+                    : "consent:grants:write";
         }
         return null;
+    }
+
+    private static boolean isPilotComprehensionPath(String uri) {
+        return "/v1/pilot/comprehension-tests".equals(uri)
+                || uri.startsWith("/v1/pilot/comprehension-tests/")
+                || "/api/v1/pilot/comprehension-tests".equals(uri)
+                || uri.startsWith("/api/v1/pilot/comprehension-tests/");
     }
 
     private void writeProblem(
