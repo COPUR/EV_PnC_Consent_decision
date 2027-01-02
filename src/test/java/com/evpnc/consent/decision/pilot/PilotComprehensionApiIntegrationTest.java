@@ -209,11 +209,14 @@ class PilotComprehensionApiIntegrationTest {
         assertThat(collectionPath).containsKeys("post", "get");
         Map<String, Object> itemPath = (Map<String, Object>) paths.get("/v1/pilot/comprehension-tests/{runId}");
         assertThat(itemPath).containsKey("get");
+        Map<String, Object> itemGet = (Map<String, Object>) itemPath.get("get");
+        Map<String, Object> itemResponses = (Map<String, Object>) itemGet.get("responses");
+        assertThat(itemResponses).containsKeys("200", "400", "401", "403", "404");
 
         Map<String, Object> apiManifest = new Yaml().load(
                 Files.readString(Path.of("api-manifest.yaml"), StandardCharsets.UTF_8));
         Map<String, Object> metadata = (Map<String, Object>) apiManifest.get("metadata");
-        assertThat((List<String>) metadata.get("cards")).contains("CON-19", "CON-92");
+        assertThat((List<String>) metadata.get("cards")).contains("CON-19", "CON-91", "CON-92");
 
         String regressionManifest = Files.readString(
                 Path.of("regression/MVP-4.manifest"), StandardCharsets.UTF_8);
@@ -269,6 +272,14 @@ class PilotComprehensionApiIntegrationTest {
             assertThat(invokeFilter(filter, "GET",
                     "/v1/pilot/comprehension-tests/11111111-1111-1111-1111-111111111111", readOnlyToken).getStatus())
                     .isEqualTo(200);
+            assertThat(invokeFilter(filter, "POST", "/api/v1/pilot/comprehension-tests", readOnlyToken).getStatus())
+                    .isEqualTo(403);
+            assertThat(invokeFilter(
+                    filter,
+                    "GET",
+                    "/api/v1/pilot/comprehension-tests/11111111-1111-1111-1111-111111111111",
+                    readOnlyToken).getStatus())
+                    .isEqualTo(200);
 
             // Non-matching sibling or nested paths must NOT falsely inherit pilot comprehension scopes
             String unrelatedScopeToken = signScopedToken(remoteKey, "consent:other:none");
@@ -314,6 +325,74 @@ class PilotComprehensionApiIntegrationTest {
                         .header("X-Tenant-Id", otherTenant))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.length()").value(0));
+    }
+
+    @Test
+    void rc16InvalidRunIdReturnsBadRequestRfc9457Problem() throws Exception {
+        mockMvc.perform(get(ENDPOINT + "/not-a-uuid")
+                        .header("Authorization", "Bearer " + bearerToken)
+                        .header("X-Tenant-Id", TENANT))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_RUN_ID"));
+    }
+
+    @Test
+    void rc16ThresholdFailPersistsFailedGateAndMalformedPayloadsDoNotPoisonIdempotencyKey() throws Exception {
+        ComprehensionTestRequest belowThreshold = PilotComprehensionServiceTest.buildCohort(
+                "cohort-api-threshold-fail", "notice-v2026.1", 20, 78);
+
+        MvcResult failedRun = mockMvc.perform(post(ENDPOINT)
+                        .header("Authorization", "Bearer " + bearerToken)
+                        .header("X-Tenant-Id", TENANT)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(belowThreshold)))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.accuracyPercent").value(78.0))
+                .andExpect(jsonPath("$.gateStatus").value("FAILED"))
+                .andReturn();
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> failedBody = objectMapper.readValue(
+                failedRun.getResponse().getContentAsString(), Map.class);
+        mockMvc.perform(get(ENDPOINT + "/" + failedBody.get("runId"))
+                        .header("Authorization", "Bearer " + bearerToken)
+                        .header("X-Tenant-Id", TENANT))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.gateStatus").value("FAILED"));
+
+        String idemKey = "con91-malformed-retry-001";
+        List<String> malformedPayloads = List.of(
+                "{\"cohortId\":null,\"noticeVersion\":\"v1\",\"submissions\":null}",
+                "{\"cohortId\":\"c1\",\"noticeVersion\":\"v1\",\"submissions\":[null]}",
+                "{\"cohortId\":\"c1\",\"noticeVersion\":\"v1\","
+                        + "\"submissions\":[{\"driverRef\":\"drv_01\",\"answers\":null}]}",
+                "{\"cohortId\":\"c1\",\"noticeVersion\":\"v1\","
+                        + "\"submissions\":[{\"driverRef\":\"drv_01\",\"answers\":[null]}]}",
+                "{\"cohortId\":\"c1\",\"noticeVersion\":\"v1\","
+                        + "\"submissions\":[{\"driverRef\":\"drv_01\","
+                        + "\"answers\":[{\"questionId\":null,\"category\":null,\"correct\":true}]}]}");
+
+        for (String invalidJson : malformedPayloads) {
+            mockMvc.perform(post(ENDPOINT)
+                            .header("Authorization", "Bearer " + bearerToken)
+                            .header("X-Tenant-Id", TENANT)
+                            .header("Idempotency-Key", idemKey)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(invalidJson))
+                    .andExpect(status().isBadRequest());
+        }
+
+        // Rejected 400 requests must not poison Idempotency-Key for a subsequent valid submission
+        ComprehensionTestRequest validPayload = PilotComprehensionServiceTest.buildCohort(
+                "cohort-api-after-malformed", "notice-v2026.1", 20, 82);
+        mockMvc.perform(post(ENDPOINT)
+                        .header("Authorization", "Bearer " + bearerToken)
+                        .header("X-Tenant-Id", TENANT)
+                        .header("Idempotency-Key", idemKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(validPayload)))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.gateStatus").value("PASSED"));
     }
 
     private static MockHttpServletResponse invokeFilter(

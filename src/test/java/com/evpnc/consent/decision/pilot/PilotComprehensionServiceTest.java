@@ -351,6 +351,25 @@ class PilotComprehensionServiceTest {
                 .satisfies(ex -> assertThat(((DecisionApiException) ex).code())
                         .isEqualTo("INVALID_DRIVER_SUBMISSION"));
 
+        List<DriverComprehensionSubmission> blankDriverRef = new ArrayList<>();
+        blankDriverRef.add(new DriverComprehensionSubmission(
+                "   ",
+                List.of(
+                        new DriverComprehensionAnswer("q1", ComprehensionQuestionCategory.DATA_SHARED, true),
+                        new DriverComprehensionAnswer("q2", ComprehensionQuestionCategory.RECIPIENT_PARTY, true))));
+        for (int i = 1; i < 20; i++) {
+            blankDriverRef.add(new DriverComprehensionSubmission(
+                    String.format("drv_%03d", i),
+                    List.of(
+                            new DriverComprehensionAnswer("q1", ComprehensionQuestionCategory.DATA_SHARED, true),
+                            new DriverComprehensionAnswer("q2", ComprehensionQuestionCategory.RECIPIENT_PARTY, true))));
+        }
+        assertThatThrownBy(() -> service.recordResult(
+                TENANT, new ComprehensionTestRequest("c-blank-driver", "v1", blankDriverRef)))
+                .isInstanceOf(DecisionApiException.class)
+                .satisfies(ex -> assertThat(((DecisionApiException) ex).code())
+                        .isEqualTo("INVALID_DRIVER_SUBMISSION"));
+
         List<DriverComprehensionSubmission> emptyAns = new ArrayList<>();
         emptyAns.add(new DriverComprehensionSubmission("drv_000", List.of()));
         for (int i = 1; i < 20; i++) {
