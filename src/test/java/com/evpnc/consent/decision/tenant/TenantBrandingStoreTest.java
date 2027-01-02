@@ -108,6 +108,22 @@ class TenantBrandingStoreTest {
                 new TenantBrandingRequest("Alpha", "#0A4D68", "#05BFDB",
                         "https://a.example/l.png", "a@a.example", "not a uri ://"), now))
                 .isInstanceOf(DecisionApiException.class);
+        assertThatThrownBy(() -> brandingStore.upsert("emsp-alpha",
+                new TenantBrandingRequest("Alpha", "#0A4D68", "#05BFDB",
+                        "https://user:pass@cdn.alpha.example/logo.png", "a@a.example", null), now))
+                .isInstanceOf(DecisionApiException.class);
+        assertThatThrownBy(() -> brandingStore.upsert("emsp-alpha",
+                new TenantBrandingRequest("Alpha\r\nHeader", "#0A4D68", "#05BFDB",
+                        "https://cdn.alpha.example/logo.png", "a@a.example", null), now))
+                .isInstanceOf(DecisionApiException.class);
+        assertThatThrownBy(() -> brandingStore.upsert("emsp-alpha",
+                new TenantBrandingRequest("Alpha", "#0A4D68", "#05BFDB",
+                        "https://cdn.alpha.example/" + "a".repeat(500), "a@a.example", null), now))
+                .isInstanceOf(DecisionApiException.class);
+        assertThatThrownBy(() -> brandingStore.upsert("emsp-alpha",
+                new TenantBrandingRequest("Alpha", "#0A4D68", "#05BFDB",
+                        "https://cdn.alpha.example/logo.png", "ops@..example.com", null), now))
+                .isInstanceOf(DecisionApiException.class);
 
         assertThat(brandingStore.count()).isZero();
         assertThat(brandingStore.findByTenantId(" ")).isEmpty();

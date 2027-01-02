@@ -137,6 +137,10 @@ class TenantIsolationAndBrandingAcceptanceTest {
                 .andExpect(status().isOk())
                 .andExpect(content().contentTypeCompatibleWith(MediaType.TEXT_HTML))
                 .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"))
+                .andExpect(header().string("Referrer-Policy", "no-referrer"))
+                .andExpect(header().string("X-Frame-Options", "DENY"))
+                .andExpect(header().string("X-Tenant-Id", TENANT_ALPHA))
                 .andReturn();
         String portalHtml = portalResult.getResponse().getContentAsString();
         assertThat(portalHtml).contains("Alpha Charge Mobility");
@@ -322,5 +326,78 @@ class TenantIsolationAndBrandingAcceptanceTest {
                         .content(payload))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.version").value(1));
+
+        // Reusing Idempotency-Key with a conflicting payload fails closed with 409.
+        String conflictingPayload = """
+                {
+                  "displayName": "Alpha Charge Mobility Updated",
+                  "primaryColor": "#0A4D68",
+                  "accentColor": "#05BFDB",
+                  "logoUrl": "https://cdn.alpha-emsp.example/logo.svg",
+                  "supportEmail": "privacy@alpha-emsp.example",
+                  "legalNoticeUrl": "https://alpha-emsp.example/kvkk"
+                }
+                """;
+        mockMvc.perform(put("/v1/tenants/{tenantId}/branding", TENANT_ALPHA)
+                        .header("Authorization", "Bearer " + alphaToken)
+                        .header("X-Tenant-Id", TENANT_ALPHA)
+                        .header("Idempotency-Key", "idem-con20-alpha-01")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(conflictingPayload))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("IDEMPOTENCY_KEY_CONFLICT"));
+
+        // Invalid payload must not poison an Idempotency-Key for a subsequent valid call.
+        String invalidPayload = """
+                {
+                  "displayName": "Bad",
+                  "primaryColor": "invalid",
+                  "accentColor": "#05BFDB",
+                  "logoUrl": "https://cdn.alpha-emsp.example/logo.svg",
+                  "supportEmail": "privacy@alpha-emsp.example"
+                }
+                """;
+        mockMvc.perform(put("/v1/tenants/{tenantId}/branding", TENANT_ALPHA)
+                        .header("Authorization", "Bearer " + alphaToken)
+                        .header("X-Tenant-Id", TENANT_ALPHA)
+                        .header("Idempotency-Key", "idem-con93-non-poison")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(invalidPayload))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_BRANDING_CONFIG"));
+
+        mockMvc.perform(put("/v1/tenants/{tenantId}/branding", TENANT_ALPHA)
+                        .header("Authorization", "Bearer " + alphaToken)
+                        .header("X-Tenant-Id", TENANT_ALPHA)
+                        .header("Idempotency-Key", "idem-con93-non-poison")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.version").value(1));
+    }
+
+    @Test
+    void openApiManifestRegressionAndAnonymityEvidenceAreConsistent() throws Exception {
+        String openApi = Files.readString(Path.of("openapi/consent-decision-v1.yaml"), StandardCharsets.UTF_8);
+        assertThat(openApi).contains("/v1/tenants/{tenantId}/branding:");
+        assertThat(openApi).contains("/v1/tenants/{tenantId}/grants:");
+        assertThat(openApi).contains("TenantBrandingRequest:");
+        assertThat(openApi).contains("TenantBrandingResponse:");
+        assertThat(openApi).contains("TenantGrantsResponse:");
+
+        String apiManifest = Files.readString(Path.of("api-manifest.yaml"), StandardCharsets.UTF_8);
+        assertThat(apiManifest).contains("- CON-20");
+        assertThat(apiManifest).contains("- CON-93");
+
+        String mvp4Manifest = Files.readString(Path.of("regression/MVP-4.manifest"), StandardCharsets.UTF_8);
+        assertThat(mvp4Manifest).contains("CON-20 | features/backlog/con_20.feature");
+        assertThat(mvp4Manifest).contains("TenantBrandingStoreTest | PASS");
+        assertThat(mvp4Manifest).contains("TenantIsolationAndBrandingAcceptanceTest | PASS");
+        assertThat(mvp4Manifest).contains("PostgresTenantBrandingRepositoryTest | PASS");
+
+        String redArtifact = Files.readString(Path.of("artifacts/red-con_20.txt"), StandardCharsets.UTF_8);
+        assertThat(redArtifact).doesNotContain("/home/").doesNotContain("/Users/");
+        String greenArtifact = Files.readString(Path.of("artifacts/green-con_20.txt"), StandardCharsets.UTF_8);
+        assertThat(greenArtifact).doesNotContain("/home/").doesNotContain("/Users/");
     }
 }

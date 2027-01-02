@@ -91,6 +91,15 @@ class PostgresRedisConsentStoreTest {
 
         store.clearLocal();
         assertThat(store.findGrant(grantId)).isEmpty();
+
+        // Multi-instance read: findGrantsByTenant queries PostgreSQL when DATABASE_URL is configured,
+        // even after local in-memory cache is empty.
+        List<PostgresRedisConsentStore.GrantRecord> dbGrants = store.findGrantsByTenant("tr-evpnc-emsp-01");
+        assertThat(dbGrants).hasSize(1);
+        assertThat(dbGrants.get(0).projection().grantId()).isEqualTo(grantId);
+        assertThat(executedSql.getLast()).contains("FROM consent_grants WHERE tenant_id = ?");
+        assertThat(executedSql.getLast()).contains("LIMIT ?");
+        assertThat(store.findGrantsByTenant(" ")).isEmpty();
     }
 
     @Test

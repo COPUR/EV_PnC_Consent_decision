@@ -215,6 +215,37 @@ class SecurityAndOriginUnitTest {
             missingTenantJwt.sign(new RSASSASigner(remoteKey));
             assertThat(invokeFilter(filter, "/v1/decisions/evaluate", missingTenantJwt.serialize()).getStatus())
                     .isEqualTo(403);
+
+            // Tenant endpoints must enforce exact tenant scopes even when path ends in /grants.
+            String tenantReadOnly = signToken(remoteKey, "https://issuer.local", "evpnc-consent-decision",
+                    now.minusSeconds(10), now.plusSeconds(300), "consent:tenants:read");
+            String tenantWriteOnly = signToken(remoteKey, "https://issuer.local", "evpnc-consent-decision",
+                    now.minusSeconds(10), now.plusSeconds(300), "consent:tenants:write");
+            String receiptsReadOnly = signToken(remoteKey, "https://issuer.local", "evpnc-consent-decision",
+                    now.minusSeconds(10), now.plusSeconds(300), "consent:receipts:read");
+
+            assertThat(invokeFilter(filter, "GET", "/v1/tenants/tr-evpnc-emsp-01/grants", tenantReadOnly).getStatus())
+                    .isEqualTo(200);
+            assertThat(invokeFilter(filter, "GET", "/api/v1/tenants/tr-evpnc-emsp-01/grants", tenantReadOnly)
+                    .getStatus())
+                    .isEqualTo(200);
+            assertThat(invokeFilter(filter, "GET", "/v1/tenants/tr-evpnc-emsp-01/branding", tenantReadOnly)
+                    .getStatus())
+                    .isEqualTo(200);
+            assertThat(invokeFilter(filter, "GET", "/v1/tenants/tr-evpnc-emsp-01/grants", receiptsReadOnly)
+                    .getStatus())
+                    .isEqualTo(403);
+            assertThat(invokeFilter(filter, "PUT", "/v1/tenants/tr-evpnc-emsp-01/branding", tenantReadOnly)
+                    .getStatus())
+                    .isEqualTo(403);
+            assertThat(invokeFilter(filter, "PUT", "/v1/tenants/tr-evpnc-emsp-01/branding", tenantWriteOnly)
+                    .getStatus())
+                    .isEqualTo(200);
+            assertThat(invokeFilter(filter, "GET", "/v1/tenants/tr-evpnc-emsp-01/branding", tenantWriteOnly)
+                    .getStatus())
+                    .isEqualTo(403);
+            assertThat(invokeFilter(filter, "POST", "/v1/decisions/evaluate/tenants", tenantWriteOnly).getStatus())
+                    .isEqualTo(403);
         } finally {
             jwksServer.stop(0);
         }
@@ -289,7 +320,15 @@ class SecurityAndOriginUnitTest {
             BearerJwtAuthFilter filter,
             String path,
             String token) throws Exception {
-        MockHttpServletRequest req = new MockHttpServletRequest("POST", path);
+        return invokeFilter(filter, "POST", path, token);
+    }
+
+    private static MockHttpServletResponse invokeFilter(
+            BearerJwtAuthFilter filter,
+            String method,
+            String path,
+            String token) throws Exception {
+        MockHttpServletRequest req = new MockHttpServletRequest(method, path);
         req.addHeader("Authorization", "Bearer " + token);
         req.addHeader("X-Tenant-Id", "tr-evpnc-emsp-01");
         MockHttpServletResponse res = new MockHttpServletResponse();
