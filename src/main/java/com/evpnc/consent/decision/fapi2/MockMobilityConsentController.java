@@ -48,7 +48,9 @@ public class MockMobilityConsentController {
     @GetMapping("/.well-known/fapi2-mobility-consent-configuration")
     public ResponseEntity<Map<String, Object>> fapi2Discovery(HttpServletRequest request) {
         if (!service.isEnabled()) {
-            return ResponseEntity.notFound().build();
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .header(HttpHeaders.CACHE_CONTROL, "no-store")
+                    .build();
         }
         String issuer = originResolver.resolveOrigin(request);
         Map<String, Object> metadata = new LinkedHashMap<>();
@@ -58,6 +60,12 @@ public class MockMobilityConsentController {
         metadata.put("token_endpoint", originResolver.publicUrl(request, "/fapi2/token"));
         metadata.put("require_pushed_authorization_requests", true);
         metadata.put("tls_client_certificate_bound_access_tokens", true);
+        metadata.put("grant_types_supported", List.of(
+                MockMobilityConsentService.GRANT_TYPE_PAR_ASSERTION,
+                MockMobilityConsentService.GRANT_TYPE_AUTH_CODE));
+        metadata.put("token_endpoint_auth_methods_supported", List.of(
+                "tls_client_auth",
+                "self_signed_tls_client_auth"));
         metadata.put("code_challenge_methods_supported", List.of("S256"));
         metadata.put("id_token_signing_alg_values_supported", List.of("ES256"));
         metadata.put("scopes_supported", MockMobilityConsentService.SUPPORTED_SCOPES.stream().sorted().toList());
@@ -68,7 +76,9 @@ public class MockMobilityConsentController {
     @GetMapping("/.well-known/ssf-configuration")
     public ResponseEntity<Map<String, Object>> ssfDiscovery(HttpServletRequest request) {
         if (!service.isEnabled()) {
-            return ResponseEntity.notFound().build();
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .header(HttpHeaders.CACHE_CONTROL, "no-store")
+                    .build();
         }
         String issuer = originResolver.resolveOrigin(request);
         Map<String, Object> metadata = new LinkedHashMap<>();
@@ -84,7 +94,9 @@ public class MockMobilityConsentController {
     @GetMapping("/fapi2/jwks.json")
     public ResponseEntity<Map<String, Object>> jwks() {
         if (!service.isEnabled()) {
-            return ResponseEntity.notFound().build();
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .header(HttpHeaders.CACHE_CONTROL, "no-store")
+                    .build();
         }
         return ResponseEntity.ok(service.jwkSetJson());
     }
@@ -95,14 +107,14 @@ public class MockMobilityConsentController {
             @RequestHeader(name = HEADER_MTLS_THUMBPRINT, required = false) String certThumbprint,
             @RequestHeader(name = HEADER_IDEMPOTENCY_KEY, required = false) String idempotencyKey) {
         MockMobilityConsentService.ParCommand cmd = body == null ? null : new MockMobilityConsentService.ParCommand(
-                asString(body.get("client_id")),
-                asString(body.get("redirect_uri")),
-                asString(body.get("scope")),
-                asString(body.get("code_challenge")),
-                asString(body.get("code_challenge_method")),
-                asString(body.get("driver_ref")),
-                asString(body.get("hub_id")),
-                asString(body.get("state")));
+                asString(body, "client_id"),
+                asString(body, "redirect_uri"),
+                asString(body, "scope"),
+                asString(body, "code_challenge"),
+                asString(body, "code_challenge_method"),
+                asString(body, "driver_ref"),
+                asString(body, "hub_id"),
+                asString(body, "state"));
         MockMobilityConsentService.ParResult result =
                 service.createPushedAuthorizationRequest(cmd, certThumbprint, idempotencyKey);
         Map<String, Object> payload = new LinkedHashMap<>();
@@ -122,10 +134,10 @@ public class MockMobilityConsentController {
         MockMobilityConsentService.TokenCommand cmd = body == null
                 ? null
                 : new MockMobilityConsentService.TokenCommand(
-                        asString(body.get("grant_type")),
-                        asString(body.get("request_uri")),
-                        asString(body.get("client_id")),
-                        asString(body.get("code_verifier")));
+                        asString(body, "grant_type"),
+                        asString(body, "request_uri"),
+                        asString(body, "client_id"),
+                        asString(body, "code_verifier"));
         String issuer = originResolver.resolveOrigin(request);
         MockMobilityConsentService.TokenAssertionResult result =
                 service.exchangeParForAssertion(cmd, certThumbprint, issuer, idempotencyKey);
@@ -151,15 +163,17 @@ public class MockMobilityConsentController {
         MockMobilityConsentService.SsfEventCommand cmd = body == null
                 ? null
                 : new MockMobilityConsentService.SsfEventCommand(
-                        asString(body.get("event_type")),
-                        asString(body.get("driver_ref")),
-                        asString(body.get("hub_id")),
-                        asString(body.get("consent_id")),
-                        asString(body.get("reason")));
+                        asString(body, "event_type"),
+                        asString(body, "driver_ref"),
+                        asString(body, "hub_id"),
+                        asString(body, "consent_id"),
+                        asString(body, "reason"));
         String issuer = originResolver.resolveOrigin(request);
         MockMobilityConsentService.SsfEventRecord record =
                 service.emitSsfEvent(cmd, certThumbprint, issuer, idempotencyKey);
-        return ResponseEntity.accepted().body(toEventMap(record));
+        return ResponseEntity.accepted()
+                .header(HttpHeaders.CACHE_CONTROL, "no-store")
+                .body(toEventMap(record));
     }
 
     @GetMapping("/fapi2/ssf/events")
@@ -167,12 +181,16 @@ public class MockMobilityConsentController {
             @RequestParam(name = "driver_ref", required = false) String driverRef,
             @RequestParam(name = "event_type", required = false) String eventType) {
         if (!service.isEnabled()) {
-            return ResponseEntity.notFound().build();
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .header(HttpHeaders.CACHE_CONTROL, "no-store")
+                    .build();
         }
         List<Map<String, Object>> events = service.listSsfEvents(driverRef, eventType).stream()
                 .map(MockMobilityConsentController::toEventMap)
                 .toList();
-        return ResponseEntity.ok(Map.of("events", events));
+        return ResponseEntity.ok()
+                .header(HttpHeaders.CACHE_CONTROL, "no-store")
+                .body(Map.of("events", events));
     }
 
     @ExceptionHandler(MockMobilityConsentException.class)
@@ -187,6 +205,7 @@ public class MockMobilityConsentController {
         problem.setProperty("code", ex.code());
         problem.setProperty("timestamp", clock.instant().toString());
         return ResponseEntity.status(ex.status())
+                .header(HttpHeaders.CACHE_CONTROL, "no-store")
                 .contentType(MediaType.APPLICATION_PROBLEM_JSON)
                 .body(problem);
     }
@@ -203,7 +222,17 @@ public class MockMobilityConsentController {
         return map;
     }
 
-    private static String asString(Object value) {
-        return value == null ? null : String.valueOf(value);
+    private static String asString(Map<String, Object> body, String field) {
+        Object value = body.get(field);
+        if (value == null) {
+            return null;
+        }
+        if (!(value instanceof String str)) {
+            throw new MockMobilityConsentException(
+                    HttpStatus.BAD_REQUEST,
+                    "INVALID_REQUEST",
+                    "Field '" + field + "' must be a JSON string");
+        }
+        return str;
     }
 }

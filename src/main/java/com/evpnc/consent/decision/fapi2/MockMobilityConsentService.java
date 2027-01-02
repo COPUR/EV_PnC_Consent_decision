@@ -26,6 +26,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Date;
 import java.util.Deque;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -34,7 +35,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -74,19 +75,26 @@ public class MockMobilityConsentService {
 
     private static final String REQUEST_URI_PREFIX = "urn:ietf:params:oauth:request_uri:";
     private static final long MAX_CLOCK_SKEW_SECONDS = 30L;
+    private static final Pattern MTLS_THUMBPRINT_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{16,128}$");
+    private static final Pattern PKCE_CHALLENGE_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{43}$");
+    private static final Pattern PKCE_VERIFIER_PATTERN = Pattern.compile("^[A-Za-z0-9._~-]{43,128}$");
+    private static final Pattern DRIVER_REF_PATTERN = Pattern.compile("^[A-Za-z0-9._:-]{3,128}$");
+    private static final Pattern TCKN_PATTERN = Pattern.compile("^[1-9][0-9]{10}$");
+    private static final Set<String> ASSERTION_MEDIA_TYPES = Set.of("consent-assertion+jwt", "at+jwt");
 
     private final boolean enabled;
     private final long parTtlSeconds;
     private final long assertionTtlSeconds;
+    private final long idempotencyTtlSeconds;
     private final int maxParEntries;
     private final int maxSsfEvents;
     private final Clock clock;
     private final ECKey signingKey;
 
-    private final Map<String, ParEntry> parStore = new ConcurrentHashMap<>();
-    private final Map<String, IdempotentEntry<ParResult>> parIdempotency = new ConcurrentHashMap<>();
-    private final Map<String, IdempotentEntry<TokenAssertionResult>> tokenIdempotency = new ConcurrentHashMap<>();
-    private final Map<String, IdempotentEntry<SsfEventRecord>> ssfIdempotency = new ConcurrentHashMap<>();
+    private final Map<String, ParEntry> parStore;
+    private final Map<String, IdempotentEntry<ParResult>> parIdempotency;
+    private final Map<String, IdempotentEntry<TokenAssertionResult>> tokenIdempotency;
+    private final Map<String, IdempotentEntry<SsfEventRecord>> ssfIdempotency;
     private final Deque<SsfEventRecord> ssfEvents = new ArrayDeque<>();
 
     public MockMobilityConsentService(
@@ -101,17 +109,24 @@ public class MockMobilityConsentService {
         this.enabled = enabled;
         this.parTtlSeconds = Math.max(30L, Math.min(300L, parTtlSeconds));
         this.assertionTtlSeconds = Math.max(60L, Math.min(900L, assertionTtlSeconds));
+        this.idempotencyTtlSeconds = Math.max(this.parTtlSeconds, this.assertionTtlSeconds);
         this.maxParEntries = Math.max(10, maxParEntries);
         this.maxSsfEvents = Math.max(10, maxSsfEvents);
         this.clock = Objects.requireNonNull(decisionClock, "decisionClock must not be null");
 
+        String normalizedEnv = envProfile == null ? "" : envProfile.trim();
         if (this.enabled
-                && "production".equalsIgnoreCase(envProfile)
+                && ("production".equalsIgnoreCase(normalizedEnv)
+                        || "prod".equalsIgnoreCase(normalizedEnv))
                 && !PublicOriginResolver.isLoopbackOrigin(publicBaseUrl)) {
             throw new IllegalStateException(
                     "FAPI 2.0 mock mobility consent service is forbidden when ENV_PROFILE=production "
                             + "on a non-loopback origin");
         }
+        this.parStore = new LinkedHashMap<>(Math.min(256, this.maxParEntries), 0.75f, false);
+        this.parIdempotency = new LinkedHashMap<>(Math.min(256, this.maxParEntries), 0.75f, false);
+        this.tokenIdempotency = new LinkedHashMap<>(Math.min(256, this.maxParEntries), 0.75f, false);
+        this.ssfIdempotency = new LinkedHashMap<>(Math.min(256, this.maxSsfEvents), 0.75f, false);
         this.signingKey = generateEcSigningKey();
     }
 
@@ -136,36 +151,31 @@ public class MockMobilityConsentService {
         String clientId = requireNonBlank(cmd.clientId(), "INVALID_CLIENT", "client_id is required");
         String redirectUri = validateRedirectUri(cmd.redirectUri());
         Set<String> scopes = validateScopes(cmd.scope());
-        String codeChallenge = requireNonBlank(
-                cmd.codeChallenge(), "INVALID_PKCE", "code_challenge is required");
+        String codeChallenge = validateCodeChallenge(cmd.codeChallenge());
         if (!"S256".equals(cmd.codeChallengeMethod())) {
             throw new MockMobilityConsentException(
                     HttpStatus.BAD_REQUEST,
                     "INVALID_PKCE_METHOD",
                     "FAPI 2.0 requires code_challenge_method=S256");
         }
-        String driverRef = requireNonBlank(cmd.driverRef(), "INVALID_SUBJECT", "driver_ref is required");
+        String driverRef = validateDriverRef(cmd.driverRef());
         String hubId = requireNonBlank(cmd.hubId(), "INVALID_HUB", "hub_id is required");
+        String normalizedState = cmd.state() == null ? "" : cmd.state().trim();
         String normalizedScope = String.join(" ", scopes);
-        String fingerprint = sha256Base64Url(String.join("|",
-                clientId, redirectUri, normalizedScope, codeChallenge, driverRef, hubId, thumbprint));
+        String fp = fingerprint(
+                clientId, redirectUri, normalizedScope, codeChallenge,
+                driverRef, hubId, normalizedState, thumbprint);
 
+        Instant now = clock.instant();
         String normalizedIdem = normalizeKey(idempotencyKey);
-        if (normalizedIdem != null) {
-            IdempotentEntry<ParResult> existing = parIdempotency.get(normalizedIdem);
-            if (existing != null) {
-                if (!existing.fingerprint().equals(fingerprint)) {
-                    throw new MockMobilityConsentException(
-                            HttpStatus.CONFLICT,
-                            "IDEMPOTENCY_KEY_CONFLICT",
-                            "Idempotency-Key was already used with a different PAR payload");
-                }
-                return existing.value();
-            }
+        ParResult replayed = lookupIdempotent(
+                parIdempotency, normalizedIdem, fp, now,
+                "Idempotency-Key was already used with a different PAR payload");
+        if (replayed != null) {
+            return replayed;
         }
 
-        evictOverflowParEntries();
-        Instant now = clock.instant();
+        evictOverflowParEntries(now);
         Instant expiresAt = now.plusSeconds(parTtlSeconds);
         String requestUri = REQUEST_URI_PREFIX + UUID.randomUUID();
 
@@ -183,9 +193,9 @@ public class MockMobilityConsentService {
         parStore.put(requestUri, entry);
 
         ParResult result = new ParResult(requestUri, parTtlSeconds);
-        if (normalizedIdem != null) {
-            parIdempotency.put(normalizedIdem, new IdempotentEntry<>(fingerprint, result));
-        }
+        storeIdempotent(
+                parIdempotency, maxParEntries, normalizedIdem, fp, result,
+                now.plusSeconds(idempotencyTtlSeconds), now);
         return result;
     }
 
@@ -207,23 +217,16 @@ public class MockMobilityConsentService {
         }
         String requestUri = requireNonBlank(cmd.requestUri(), "INVALID_GRANT", "request_uri is required");
         String clientId = requireNonBlank(cmd.clientId(), "INVALID_CLIENT", "client_id is required");
-        String codeVerifier = requireNonBlank(
-                cmd.codeVerifier(), "INVALID_PKCE_VERIFIER", "code_verifier is required");
+        String codeVerifier = validateCodeVerifier(cmd.codeVerifier());
 
-        String fingerprint = sha256Base64Url(String.join("|",
-                cmd.grantType(), requestUri, clientId, codeVerifier, thumbprint));
+        String fp = fingerprint(cmd.grantType(), requestUri, clientId, codeVerifier, thumbprint);
+        Instant now = clock.instant();
         String normalizedIdem = normalizeKey(idempotencyKey);
-        if (normalizedIdem != null) {
-            IdempotentEntry<TokenAssertionResult> existing = tokenIdempotency.get(normalizedIdem);
-            if (existing != null) {
-                if (!existing.fingerprint().equals(fingerprint)) {
-                    throw new MockMobilityConsentException(
-                            HttpStatus.CONFLICT,
-                            "IDEMPOTENCY_KEY_CONFLICT",
-                            "Idempotency-Key was already used with a different token request");
-                }
-                return existing.value();
-            }
+        TokenAssertionResult replayed = lookupIdempotent(
+                tokenIdempotency, normalizedIdem, fp, now,
+                "Idempotency-Key was already used with a different token request");
+        if (replayed != null) {
+            return replayed;
         }
 
         ParEntry entry = parStore.get(requestUri);
@@ -235,8 +238,7 @@ public class MockMobilityConsentService {
             throw new MockMobilityConsentException(
                     HttpStatus.BAD_REQUEST, "REQUEST_URI_ALREADY_USED", "PAR request_uri was already consumed");
         }
-        Instant now = clock.instant();
-        if (entry.expiresAt().isBefore(now)) {
+        if (!entry.expiresAt().isAfter(now)) {
             throw new MockMobilityConsentException(
                     HttpStatus.BAD_REQUEST, "REQUEST_URI_EXPIRED", "PAR request_uri has expired");
         }
@@ -244,18 +246,14 @@ public class MockMobilityConsentService {
             throw new MockMobilityConsentException(
                     HttpStatus.UNAUTHORIZED, "CLIENT_MISMATCH", "client_id does not match PAR");
         }
-        if (!MessageDigest.isEqual(
-                entry.thumbprint().getBytes(StandardCharsets.UTF_8),
-                thumbprint.getBytes(StandardCharsets.UTF_8))) {
+        if (!constantTimeEquals(entry.thumbprint(), thumbprint)) {
             throw new MockMobilityConsentException(
                     HttpStatus.UNAUTHORIZED,
                     "MTLS_BINDING_MISMATCH",
                     "mTLS client certificate thumbprint does not match PAR binding");
         }
         String computedChallenge = sha256Base64Url(codeVerifier);
-        if (!MessageDigest.isEqual(
-                entry.codeChallenge().getBytes(StandardCharsets.UTF_8),
-                computedChallenge.getBytes(StandardCharsets.UTF_8))) {
+        if (!constantTimeEquals(entry.codeChallenge(), computedChallenge)) {
             throw new MockMobilityConsentException(
                     HttpStatus.BAD_REQUEST,
                     "INVALID_PKCE_VERIFIER",
@@ -277,9 +275,9 @@ public class MockMobilityConsentService {
                 CONSENT_VERSION,
                 entry.thumbprint());
 
-        if (normalizedIdem != null) {
-            tokenIdempotency.put(normalizedIdem, new IdempotentEntry<>(fingerprint, result));
-        }
+        storeIdempotent(
+                tokenIdempotency, maxParEntries, normalizedIdem, fp, result,
+                now.plusSeconds(idempotencyTtlSeconds), now);
         return result;
     }
 
@@ -295,6 +293,10 @@ public class MockMobilityConsentService {
             if (!signingKey.getKeyID().equals(jwt.getHeader().getKeyID())) {
                 return false;
             }
+            JOSEObjectType typ = jwt.getHeader().getType();
+            if (typ == null || !ASSERTION_MEDIA_TYPES.contains(typ.toString())) {
+                return false;
+            }
             if (!jwt.verify(new ECDSAVerifier(signingKey.toPublicJWK()))) {
                 return false;
             }
@@ -308,15 +310,40 @@ public class MockMobilityConsentService {
             if (nbf != null && nbf.toInstant().minusSeconds(MAX_CLOCK_SKEW_SECONDS).isAfter(now)) {
                 return false;
             }
-            if (expectedThumbprint != null && !expectedThumbprint.isBlank()) {
-                Object cnfObj = claims.getClaim("cnf");
-                if (!(cnfObj instanceof Map<?, ?> cnfMap)) {
-                    return false;
-                }
-                Object x5t = cnfMap.get("x5t#S256");
-                return expectedThumbprint.equals(x5t);
+            return matchesCnfThumbprint(claims, expectedThumbprint);
+        } catch (ParseException | JOSEException ex) {
+            return false;
+        }
+    }
+
+    public boolean verifySsfEvent(String compactSetJwt, String expectedThumbprint) {
+        if (compactSetJwt == null || compactSetJwt.isBlank()) {
+            return false;
+        }
+        try {
+            SignedJWT jwt = SignedJWT.parse(compactSetJwt);
+            if (!JWSAlgorithm.ES256.equals(jwt.getHeader().getAlgorithm())) {
+                return false;
             }
-            return true;
+            if (!signingKey.getKeyID().equals(jwt.getHeader().getKeyID())) {
+                return false;
+            }
+            JOSEObjectType typ = jwt.getHeader().getType();
+            if (typ == null || !"secevent+jwt".equals(typ.toString())) {
+                return false;
+            }
+            if (!jwt.verify(new ECDSAVerifier(signingKey.toPublicJWK()))) {
+                return false;
+            }
+            JWTClaimsSet claims = jwt.getJWTClaimsSet();
+            if (claims.getIssuer() == null || claims.getJWTID() == null || claims.getIssueTime() == null) {
+                return false;
+            }
+            Object eventsClaim = claims.getClaim("events");
+            if (!(eventsClaim instanceof Map<?, ?> eventsMap) || eventsMap.isEmpty()) {
+                return false;
+            }
+            return matchesCnfThumbprint(claims, expectedThumbprint);
         } catch (ParseException | JOSEException ex) {
             return false;
         }
@@ -336,30 +363,23 @@ public class MockMobilityConsentService {
         String eventType = requireNonBlank(cmd.eventType(), "INVALID_SSF_EVENT", "event_type is required");
         if (!SUPPORTED_SSF_EVENTS.contains(eventType)) {
             throw new MockMobilityConsentException(
-                    HttpStatus.BAD_REQUEST, "UNSUPPORTED_SSF_EVENT", "Unsupported SSF event_type: " + eventType);
+                    HttpStatus.BAD_REQUEST, "UNSUPPORTED_SSF_EVENT", "Unsupported SSF event_type");
         }
-        String driverRef = requireNonBlank(cmd.driverRef(), "INVALID_SUBJECT", "driver_ref is required");
+        String driverRef = validateDriverRef(cmd.driverRef());
         String hubId = requireNonBlank(cmd.hubId(), "INVALID_HUB", "hub_id is required");
         String consentId = requireNonBlank(cmd.consentId(), "INVALID_CONSENT_ID", "consent_id is required");
         String reason = cmd.reason() == null ? "" : cmd.reason().trim();
 
-        String fingerprint = sha256Base64Url(String.join("|",
-                eventType, driverRef, hubId, consentId, reason, thumbprint));
+        String fp = fingerprint(eventType, driverRef, hubId, consentId, reason, thumbprint);
+        Instant now = clock.instant();
         String normalizedIdem = normalizeKey(idempotencyKey);
-        if (normalizedIdem != null) {
-            IdempotentEntry<SsfEventRecord> existing = ssfIdempotency.get(normalizedIdem);
-            if (existing != null) {
-                if (!existing.fingerprint().equals(fingerprint)) {
-                    throw new MockMobilityConsentException(
-                            HttpStatus.CONFLICT,
-                            "IDEMPOTENCY_KEY_CONFLICT",
-                            "Idempotency-Key was already used with a different SSF event payload");
-                }
-                return existing.value();
-            }
+        SsfEventRecord replayed = lookupIdempotent(
+                ssfIdempotency, normalizedIdem, fp, now,
+                "Idempotency-Key was already used with a different SSF event payload");
+        if (replayed != null) {
+            return replayed;
         }
 
-        Instant now = clock.instant();
         String eventId = UUID.randomUUID().toString();
         String issuer = requireNonBlank(issuerUrl, "INVALID_ISSUER", "issuerUrl is required");
 
@@ -402,9 +422,9 @@ public class MockMobilityConsentService {
         }
         ssfEvents.addLast(record);
 
-        if (normalizedIdem != null) {
-            ssfIdempotency.put(normalizedIdem, new IdempotentEntry<>(fingerprint, record));
-        }
+        storeIdempotent(
+                ssfIdempotency, maxSsfEvents, normalizedIdem, fp, record,
+                now.plusSeconds(idempotencyTtlSeconds), now);
         return record;
     }
 
@@ -464,6 +484,18 @@ public class MockMobilityConsentService {
         }
     }
 
+    private static boolean matchesCnfThumbprint(JWTClaimsSet claims, String expectedThumbprint) {
+        if (expectedThumbprint == null || expectedThumbprint.isBlank()) {
+            return true;
+        }
+        Object cnfObj = claims.getClaim("cnf");
+        if (!(cnfObj instanceof Map<?, ?> cnfMap)) {
+            return false;
+        }
+        Object x5t = cnfMap.get("x5t#S256");
+        return x5t instanceof String actual && constantTimeEquals(expectedThumbprint, actual);
+    }
+
     private static String requireThumbprint(String thumbprint) {
         if (thumbprint == null || thumbprint.isBlank()) {
             throw new MockMobilityConsentException(
@@ -471,7 +503,49 @@ public class MockMobilityConsentService {
                     "MTLS_CERT_REQUIRED",
                     "mTLS client certificate SHA-256 thumbprint header is required");
         }
-        return thumbprint.trim();
+        String trimmed = thumbprint.trim();
+        if (!MTLS_THUMBPRINT_PATTERN.matcher(trimmed).matches()) {
+            throw new MockMobilityConsentException(
+                    HttpStatus.UNAUTHORIZED,
+                    "INVALID_MTLS_THUMBPRINT",
+                    "mTLS client certificate thumbprint must be a valid base64url token");
+        }
+        return trimmed;
+    }
+
+    private static String validateCodeChallenge(String codeChallenge) {
+        String trimmed = requireNonBlank(codeChallenge, "INVALID_PKCE", "code_challenge is required");
+        if (!PKCE_CHALLENGE_PATTERN.matcher(trimmed).matches()) {
+            throw new MockMobilityConsentException(
+                    HttpStatus.BAD_REQUEST,
+                    "INVALID_PKCE",
+                    "FAPI 2.0 S256 code_challenge must be a 43-character base64url SHA-256 digest");
+        }
+        return trimmed;
+    }
+
+    private static String validateCodeVerifier(String codeVerifier) {
+        String trimmed = requireNonBlank(codeVerifier, "INVALID_PKCE_VERIFIER", "code_verifier is required");
+        if (!PKCE_VERIFIER_PATTERN.matcher(trimmed).matches()) {
+            throw new MockMobilityConsentException(
+                    HttpStatus.BAD_REQUEST,
+                    "INVALID_PKCE_VERIFIER",
+                    "PKCE code_verifier must be 43 to 128 RFC 7636 unreserved characters");
+        }
+        return trimmed;
+    }
+
+    private static String validateDriverRef(String driverRef) {
+        String trimmed = requireNonBlank(driverRef, "INVALID_SUBJECT", "driver_ref is required");
+        if (trimmed.contains("@")
+                || TCKN_PATTERN.matcher(trimmed).matches()
+                || !DRIVER_REF_PATTERN.matcher(trimmed).matches()) {
+            throw new MockMobilityConsentException(
+                    HttpStatus.BAD_REQUEST,
+                    "INVALID_SUBJECT",
+                    "driver_ref must be a pseudonymous identifier without PII");
+        }
+        return trimmed;
     }
 
     private static String requireNonBlank(String value, String code, String message) {
@@ -483,9 +557,22 @@ public class MockMobilityConsentService {
 
     private static String validateRedirectUri(String redirectUri) {
         String trimmed = requireNonBlank(redirectUri, "INVALID_REDIRECT_URI", "redirect_uri is required");
+        if (trimmed.contains("\\")) {
+            throw new MockMobilityConsentException(
+                    HttpStatus.BAD_REQUEST, "INVALID_REDIRECT_URI", "Malformed redirect_uri");
+        }
         try {
             URI parsed = URI.create(trimmed);
             String scheme = parsed.getScheme() == null ? "" : parsed.getScheme().toLowerCase(Locale.ROOT);
+            String host = parsed.getHost();
+            if (host == null || host.isBlank()
+                    || parsed.getRawFragment() != null
+                    || parsed.getRawUserInfo() != null) {
+                throw new MockMobilityConsentException(
+                        HttpStatus.BAD_REQUEST,
+                        "INVALID_REDIRECT_URI",
+                        "FAPI 2.0 redirect_uri must include a host and omit fragments or userinfo");
+            }
             if ("https".equals(scheme) || ("http".equals(scheme) && PublicOriginResolver.isLoopbackOrigin(trimmed))) {
                 return trimmed;
             }
@@ -512,7 +599,7 @@ public class MockMobilityConsentService {
         for (String scope : requested) {
             if (!SUPPORTED_SCOPES.contains(scope)) {
                 throw new MockMobilityConsentException(
-                        HttpStatus.BAD_REQUEST, "INVALID_SCOPE", "Unsupported scope: " + scope);
+                        HttpStatus.BAD_REQUEST, "INVALID_SCOPE", "Unsupported mobility consent scope");
             }
         }
         boolean hasMobilityScope = requested.stream().anyMatch(s -> s.startsWith("mobility:"));
@@ -525,12 +612,69 @@ public class MockMobilityConsentService {
         return requested;
     }
 
-    private void evictOverflowParEntries() {
-        Instant now = clock.instant();
-        parStore.entrySet().removeIf(e -> e.getValue().expiresAt().isBefore(now));
-        if (parStore.size() >= maxParEntries) {
-            parStore.clear();
+    private void evictOverflowParEntries(Instant now) {
+        parStore.entrySet().removeIf(e -> !e.getValue().expiresAt().isAfter(now));
+        Iterator<Map.Entry<String, ParEntry>> it = parStore.entrySet().iterator();
+        while (parStore.size() >= maxParEntries && it.hasNext()) {
+            it.next();
+            it.remove();
         }
+    }
+
+    private static <T> T lookupIdempotent(
+            Map<String, IdempotentEntry<T>> store,
+            String key,
+            String incomingFingerprint,
+            Instant now,
+            String conflictMessage) {
+        if (key == null) {
+            return null;
+        }
+        store.entrySet().removeIf(e -> !e.getValue().expiresAt().isAfter(now));
+        IdempotentEntry<T> existing = store.get(key);
+        if (existing == null) {
+            return null;
+        }
+        if (!constantTimeEquals(existing.fingerprint(), incomingFingerprint)) {
+            throw new MockMobilityConsentException(
+                    HttpStatus.CONFLICT, "IDEMPOTENCY_KEY_CONFLICT", conflictMessage);
+        }
+        return existing.value();
+    }
+
+    private static <T> void storeIdempotent(
+            Map<String, IdempotentEntry<T>> store,
+            int maxEntries,
+            String key,
+            String fp,
+            T value,
+            Instant expiresAt,
+            Instant now) {
+        if (key == null) {
+            return;
+        }
+        store.entrySet().removeIf(e -> !e.getValue().expiresAt().isAfter(now));
+        Iterator<Map.Entry<String, IdempotentEntry<T>>> it = store.entrySet().iterator();
+        while (store.size() >= maxEntries && it.hasNext()) {
+            it.next();
+            it.remove();
+        }
+        store.put(key, new IdempotentEntry<>(fp, value, expiresAt));
+    }
+
+    private static boolean constantTimeEquals(String a, String b) {
+        return MessageDigest.isEqual(
+                a.getBytes(StandardCharsets.UTF_8),
+                b.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String fingerprint(String... fields) {
+        StringBuilder sb = new StringBuilder();
+        for (String field : fields) {
+            String safe = field == null ? "" : field;
+            sb.append(safe.length()).append(':').append(safe).append(';');
+        }
+        return sha256Base64Url(sb.toString());
     }
 
     private static String normalizeKey(String key) {
@@ -578,7 +722,7 @@ public class MockMobilityConsentService {
         }
     }
 
-    private record IdempotentEntry<T>(String fingerprint, T value) {
+    private record IdempotentEntry<T>(String fingerprint, T value, Instant expiresAt) {
     }
 
     /**
