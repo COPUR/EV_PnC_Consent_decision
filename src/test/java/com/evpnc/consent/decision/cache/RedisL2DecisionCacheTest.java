@@ -231,7 +231,69 @@ class RedisL2DecisionCacheTest {
         assertThat(disabled.get(TENANT, DRIVER, HUB, PURPOSE, CATEGORIES)).isEmpty();
         disabled.put(allow);
         disabled.invalidateGrant(grantId);
+        disabled.invalidateDriverHub(TENANT, DRIVER, HUB);
+        disabled.invalidateDriverPurposes(TENANT, DRIVER, List.of(PURPOSE));
+        disabled.invalidateDriver(TENANT, DRIVER);
+        disabled.invalidateHub(TENANT, HUB);
+        disabled.clear();
         disabled.close();
+
+        // CON-94: cover corrupted JSON, expired L2 entry, non-ALLOW entry, blank/same-origin Pub/Sub,
+        // and null/empty purpose invalidation guards.
+        InMemoryRedisBackend edgeBackend = new InMemoryRedisBackend(() -> clock.instant());
+        BoundedDecisionCache edgeL1 = new BoundedDecisionCache(10, clock);
+        RedisL2DecisionCache edgeL2 = new RedisL2DecisionCache(
+                edgeL1, om, " ", 900, " ", edgeBackend, clock, true);
+        edgeL1.attachL2(edgeL2);
+        edgeL1.put(allow);
+        String storedKey = edgeBackend.storedKeys().stream()
+                .filter(k -> k.startsWith("con:pdp:l2:v1:"))
+                .findFirst()
+                .orElseThrow();
+
+        // Corrupted JSON in Redis is evicted safely and increments errorCount.
+        edgeBackend.setex(storedKey, 60L, "{corrupt-json");
+        assertThat(edgeL2.get(TENANT, DRIVER, HUB, PURPOSE, CATEGORIES)).isEmpty();
+        assertThat(edgeL2.errorCount()).isGreaterThanOrEqualTo(1L);
+
+        // Non-ALLOW entry stored in Redis is rejected and deleted.
+        DecisionResponse denyEntry = new DecisionResponse(
+                UUID.randomUUID(), TENANT, "", HUB, PURPOSE, CATEGORIES,
+                DecisionOutcome.DENY, DecisionReasonCode.GRANT_REVOKED, "revoked", 0, true, false,
+                NOW, NOW.plusSeconds(60), grantId, safeguardId, "v1.0.0", "c");
+        edgeBackend.setex(storedKey, 60L, "{\"response\":" + om.writeValueAsString(denyEntry) + "}");
+        assertThat(edgeL2.get(TENANT, DRIVER, HUB, PURPOSE, CATEGORIES)).isEmpty();
+
+        // Expired ALLOW entry in Redis is rejected and deleted.
+        DecisionResponse expiredEntry = allowResponse(grantId, safeguardId, 60, NOW.minusSeconds(5));
+        edgeBackend.setex(storedKey, 60L, "{\"response\":" + om.writeValueAsString(expiredEntry) + "}");
+        assertThat(edgeL2.get(TENANT, DRIVER, HUB, PURPOSE, CATEGORIES)).isEmpty();
+
+        // Blank, missing-scope, DRIVER, and GRANT Pub/Sub messages + null/empty invalidations.
+        edgeL2.onInvalidationMessage(null);
+        edgeL2.onInvalidationMessage(" ");
+        edgeL2.onInvalidationMessage("{\"originNodeId\":\"other\"}");
+        edgeL2.onInvalidationMessage("{\"originNodeId\":\"other\",\"scope\":\"DRIVER\","
+                + "\"tenantId\":\"" + TENANT + "\",\"driverHash\":\"abc\"}");
+        edgeL2.onInvalidationMessage("{\"originNodeId\":\"other\",\"scope\":\"GRANT\","
+                + "\"grantId\":\"" + grantId + "\"}");
+        edgeL2.invalidateDriverPurposes(TENANT, DRIVER, List.of());
+        edgeL2.invalidateDriverPurposes(TENANT, DRIVER, Arrays.asList(null, " "));
+        edgeL2.invalidateGrant(null);
+        edgeL2.put(allow, () -> false);
+        edgeL2.put(allow, null);
+        edgeL2.put(null, () -> true);
+        edgeL2.onInvalidationMessage("{\"originNodeId\":\"other\",\"scope\":\"DRIVER_HUB\","
+                + "\"tenantId\":\"" + TENANT + "\",\"driverHash\":\"abc\",\"hubId\":\"" + HUB + "\"}");
+        edgeL2.onInvalidationMessage("{\"originNodeId\":\"other\",\"scope\":\"DRIVER_PURPOSES\","
+                + "\"tenantId\":\"" + TENANT + "\",\"driverHash\":\"abc\",\"purposes\":[\"" + PURPOSE + "\", \" \"]}");
+
+        // Cover failing-backend error branches across invalidations and close.
+        failingL2.invalidateDriverPurposes(TENANT, DRIVER, List.of(PURPOSE));
+        failingL2.invalidateDriverHub(TENANT, DRIVER, HUB);
+        failingL2.invalidateHub(TENANT, HUB);
+        failingL2.clear();
+        failingL2.close();
     }
 
     private static final class InMemoryRedisBackend implements RedisL2DecisionCache.RedisBackend {

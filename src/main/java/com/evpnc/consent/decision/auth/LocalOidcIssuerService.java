@@ -54,6 +54,8 @@ public class LocalOidcIssuerService {
             "consent:grants:write",
             "consent:receipts:read",
             "consent:projections:write",
+            "consent:tenants:read",
+            "consent:tenants:write",
             "payments:read",
             "payments:write",
             "invoices:read",

@@ -85,7 +85,7 @@ public class BearerJwtAuthFilter extends OncePerRequestFilter {
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        String uri = request.getRequestURI();
+        String uri = stripMatrixParams(request.getRequestURI());
         return uri == null || (!uri.startsWith("/v1/") && !uri.startsWith("/api/v1/"));
     }
 
@@ -168,15 +168,22 @@ public class BearerJwtAuthFilter extends OncePerRequestFilter {
 
         String headerTenant = request.getHeader(DecisionController.HEADER_TENANT_ID);
         Object claimTenantObj = claims.getClaim("tenant_id");
+        String claimTenant = claimTenantObj == null
+                ? ""
+                : String.valueOf(claimTenantObj).trim().toLowerCase(Locale.ROOT);
         if (headerTenant != null && !headerTenant.isBlank()) {
-            String claimTenant = claimTenantObj == null
-                    ? ""
-                    : String.valueOf(claimTenantObj).trim().toLowerCase(Locale.ROOT);
             if (claimTenant.isBlank() || !claimTenant.equals(headerTenant.trim().toLowerCase(Locale.ROOT))) {
                 writeProblem(request, response, HttpStatus.FORBIDDEN, "TENANT_MISMATCH",
                         "Authenticated token tenant_id does not match X-Tenant-Id header", false);
                 return;
             }
+        }
+        String pathTenant = extractTenantPathSegment(stripMatrixParams(request.getRequestURI()));
+        if (pathTenant != null
+                && (claimTenant.isBlank() || !claimTenant.equals(pathTenant.toLowerCase(Locale.ROOT)))) {
+            writeProblem(request, response, HttpStatus.FORBIDDEN, "TENANT_MISMATCH",
+                    "Authenticated token tenant_id does not match target tenant path", false);
+            return;
         }
 
         filterChain.doFilter(request, response);
@@ -244,8 +251,13 @@ public class BearerJwtAuthFilter extends OncePerRequestFilter {
     }
 
     private static String resolveRequiredScope(HttpServletRequest request) {
-        String uri = request.getRequestURI();
+        String uri = stripMatrixParams(request.getRequestURI());
         String method = request.getMethod();
+        if (isTenantPath(uri)) {
+            return ("GET".equalsIgnoreCase(method) || "HEAD".equalsIgnoreCase(method))
+                    ? "consent:tenants:read"
+                    : "consent:tenants:write";
+        }
         if (uri.contains("/decisions")) {
             return "consent:decisions:evaluate";
         }
@@ -262,6 +274,50 @@ public class BearerJwtAuthFilter extends OncePerRequestFilter {
             return "consent:decisions:evaluate";
         }
         return null;
+    }
+
+    private static boolean isTenantPath(String uri) {
+        return "/v1/tenants".equals(uri)
+                || uri.startsWith("/v1/tenants/")
+                || "/api/v1/tenants".equals(uri)
+                || uri.startsWith("/api/v1/tenants/");
+    }
+
+    private static String extractTenantPathSegment(String uri) {
+        if (uri == null) {
+            return null;
+        }
+        String rest;
+        if (uri.startsWith("/v1/tenants/")) {
+            rest = uri.substring("/v1/tenants/".length());
+        } else if (uri.startsWith("/api/v1/tenants/")) {
+            rest = uri.substring("/api/v1/tenants/".length());
+        } else {
+            return null;
+        }
+        int slash = rest.indexOf('/');
+        String segment = (slash >= 0 ? rest.substring(0, slash) : rest).trim();
+        return segment.isEmpty() ? null : segment;
+    }
+
+    private static String stripMatrixParams(String uri) {
+        if (uri == null || uri.indexOf(';') < 0) {
+            return uri;
+        }
+        StringBuilder out = new StringBuilder(uri.length());
+        boolean skipping = false;
+        for (int i = 0; i < uri.length(); i++) {
+            char ch = uri.charAt(i);
+            if (ch == ';') {
+                skipping = true;
+            } else if (ch == '/') {
+                skipping = false;
+                out.append(ch);
+            } else if (!skipping) {
+                out.append(ch);
+            }
+        }
+        return out.toString();
     }
 
     private void writeProblem(

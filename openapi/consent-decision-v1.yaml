@@ -111,6 +111,108 @@ paths:
           description: Session authorization result (`CAPTURED`, `CAP_EXCEEDED`, or `DENIED`)
         '409':
           description: Idempotency-Key reused with conflicting payload (`IDEMPOTENCY_KEY_CONFLICT`)
+  /v1/tenants/{tenantId}/branding:
+    put:
+      operationId: upsertTenantBranding
+      summary: Provision or update per-eMSP tenant portal branding (CON-20, RC-TEN-002)
+      parameters:
+        - $ref: '#/components/parameters/TenantIdPath'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TenantBrandingRequest'
+      responses:
+        '200':
+          description: Validated per-eMSP tenant branding persisted (idempotent on identical replay)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantBrandingResponse'
+        '400':
+          description: Invalid tenant ID or branding payload (RFC 9457 ProblemDetails; zero partial state written)
+        '401':
+          description: Missing or invalid OAuth2 Bearer JWT
+        '403':
+          description: Insufficient scope (`consent:tenants:write`) or cross-tenant mismatch (`TENANT_MISMATCH`)
+        '409':
+          description: Idempotency-Key reused with conflicting payload (`IDEMPOTENCY_KEY_CONFLICT`)
+        '503':
+          description: Bounded branding store capacity exceeded (`TENANT_BRANDING_CAPACITY_EXCEEDED`)
+    post:
+      operationId: createOrUpdateTenantBranding
+      summary: Provision or update per-eMSP tenant portal branding via POST (CON-20, RC-TEN-002)
+      parameters:
+        - $ref: '#/components/parameters/TenantIdPath'
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TenantBrandingRequest'
+      responses:
+        '200':
+          description: Validated per-eMSP tenant branding persisted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantBrandingResponse'
+        '400':
+          description: Invalid tenant ID or branding payload (RFC 9457 ProblemDetails)
+        '401':
+          description: Missing or invalid OAuth2 Bearer JWT
+        '403':
+          description: Insufficient scope (`consent:tenants:write`) or cross-tenant mismatch (`TENANT_MISMATCH`)
+        '409':
+          description: Idempotency-Key reused with conflicting payload (`IDEMPOTENCY_KEY_CONFLICT`)
+        '503':
+          description: Bounded branding store capacity exceeded (`TENANT_BRANDING_CAPACITY_EXCEEDED`)
+    get:
+      operationId: getTenantBranding
+      summary: Retrieve tenant-scoped per-eMSP branding configuration (CON-20, RC-TEN-002)
+      parameters:
+        - $ref: '#/components/parameters/TenantIdPath'
+        - $ref: '#/components/parameters/TenantIdHeader'
+      responses:
+        '200':
+          description: Configured tenant branding
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantBrandingResponse'
+        '400':
+          description: Invalid tenant ID or missing/blank X-Tenant-Id header (RFC 9457 ProblemDetails)
+        '401':
+          description: Missing or invalid OAuth2 Bearer JWT
+        '403':
+          description: Insufficient scope (`consent:tenants:read`) or cross-tenant mismatch (`TENANT_MISMATCH`)
+        '404':
+          description: Tenant branding not configured (`TENANT_BRANDING_NOT_FOUND`)
+  /v1/tenants/{tenantId}/grants:
+    get:
+      operationId: listTenantGrants
+      summary: List consent grants isolated to the authenticated eMSP tenant (CON-20, RC-TEN-001)
+      parameters:
+        - $ref: '#/components/parameters/TenantIdPath'
+        - $ref: '#/components/parameters/TenantIdHeader'
+      responses:
+        '200':
+          description: Strictly tenant-scoped consent grant summaries (bounded)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantGrantsResponse'
+        '400':
+          description: Invalid tenant ID or missing/blank X-Tenant-Id header (RFC 9457 ProblemDetails)
+        '401':
+          description: Missing or invalid OAuth2 Bearer JWT
+        '403':
+          description: Insufficient scope (`consent:tenants:read`) or cross-tenant mismatch (`TENANT_MISMATCH`)
 components:
   securitySchemes:
     bearerJwt:
@@ -118,6 +220,13 @@ components:
       scheme: bearer
       bearerFormat: JWT
   parameters:
+    TenantIdPath:
+      name: tenantId
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: '^[a-z0-9][a-z0-9-]{1,62}$'
     TenantIdHeader:
       name: X-Tenant-Id
       in: header
@@ -165,3 +274,47 @@ components:
         safeguardId: { type: string, format: uuid, nullable: true }
         evaluatedAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
+    TenantBrandingRequest:
+      type: object
+      required: [displayName, primaryColor, accentColor, logoUrl, supportEmail]
+      properties:
+        displayName: { type: string, minLength: 1, maxLength: 120 }
+        primaryColor: { type: string, pattern: '^#[0-9A-Fa-f]{6}$' }
+        accentColor: { type: string, pattern: '^#[0-9A-Fa-f]{6}$' }
+        logoUrl: { type: string, format: uri, maxLength: 512 }
+        supportEmail: { type: string, format: email, maxLength: 254 }
+        legalNoticeUrl: { type: [string, 'null'], format: uri, maxLength: 512 }
+    TenantBrandingResponse:
+      type: object
+      required: [tenantId, displayName, primaryColor, accentColor, logoUrl, supportEmail, version, updatedAt]
+      properties:
+        tenantId: { type: string, pattern: '^[a-z0-9][a-z0-9-]{1,62}$' }
+        displayName: { type: string }
+        primaryColor: { type: string, pattern: '^#[0-9A-F]{6}$' }
+        accentColor: { type: string, pattern: '^#[0-9A-F]{6}$' }
+        logoUrl: { type: string, format: uri }
+        supportEmail: { type: string, format: email }
+        legalNoticeUrl: { type: [string, 'null'], format: uri }
+        version: { type: integer, format: int64, minimum: 1 }
+        updatedAt: { type: string, format: date-time }
+    TenantGrantSummary:
+      type: object
+      required: [grantId, tenantId, driverRef, hubId, status, mandateId, emaid, spendCapMinor]
+      properties:
+        grantId: { type: string, format: uuid }
+        tenantId: { type: string }
+        driverRef: { type: string }
+        hubId: { type: string }
+        status: { type: string }
+        mandateId: { type: string }
+        emaid: { type: string }
+        spendCapMinor: { type: integer, format: int64 }
+    TenantGrantsResponse:
+      type: object
+      required: [tenantId, grants]
+      properties:
+        tenantId: { type: string }
+        grants:
+          type: array
+          items:
+            $ref: '#/components/schemas/TenantGrantSummary'

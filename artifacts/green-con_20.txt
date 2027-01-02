@@ -1,0 +1,18 @@
+> Task :clean
+> Task :compileJava
+> Task :processResources
+> Task :classes
+> Task :compileTestJava
+> Task :processTestResources
+> Task :testClasses
+> Task :checkstyleMain
+> Task :checkstyleTest
+> Task :test
+> Task :jacocoTestReport
+> Task :jacocoTestCoverageVerification
+> Task :check
+
+BUILD SUCCESSFUL
+72 tests completed, 0 failed, 0 skipped
+Bundle line coverage: 92.72% (3439/3709, gate >= 85%)
+All packages >= 85%: web 97.76%, tenant 96.60%, projection 96.55%, service 96.31%, model 95.73%, api 95.49%, persistence 95.11%, outbox 93.37%, shared 91.11%, kafka 90.87%, auth 90.54%, config 89.09%, audit 89.04%, cache 85.04%
