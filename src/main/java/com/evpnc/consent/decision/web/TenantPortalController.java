@@ -1,10 +1,17 @@
 package com.evpnc.consent.decision.web;
 
 import com.evpnc.consent.decision.api.DecisionApiException;
+import com.evpnc.consent.decision.api.DecisionController;
 import com.evpnc.consent.decision.api.TenantBrandingController;
 import com.evpnc.consent.decision.tenant.TenantBranding;
 import com.evpnc.consent.decision.tenant.TenantBrandingStore;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.util.Objects;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -16,23 +23,55 @@ import org.springframework.web.bind.annotation.ResponseBody;
 
 /**
  * Renders the tenant-scoped, per-eMSP branded consent portal view ({@code RC-TEN-002}).
- * Fails closed with 404 when a tenant has not been provisioned, never falling back to another tenant.
+ * Fails closed with 404 when a tenant has not been provisioned or 503 when disabled via feature flag,
+ * never falling back to another tenant.
  */
 @Controller
 public class TenantPortalController {
 
+    public static final String CODE_PORTAL_DISABLED = "TENANT_PORTAL_DISABLED";
+    public static final String METRIC_PORTAL_RENDER = "evpnc.tenant.portal.render";
     private static final String CSP_POLICY =
             "default-src 'none'; style-src 'unsafe-inline'; img-src https:; frame-ancestors 'none'";
 
     private final TenantBrandingStore brandingStore;
+    private final boolean portalEnabled;
+    private final Counter renderCounter;
 
-    public TenantPortalController(TenantBrandingStore brandingStore) {
+    @Autowired
+    public TenantPortalController(
+            TenantBrandingStore brandingStore,
+            @Value("${evpnc.tenant.portal.enabled:true}") boolean portalEnabled,
+            ObjectProvider<MeterRegistry> meterRegistryProvider) {
+        this(
+                brandingStore,
+                portalEnabled,
+                meterRegistryProvider != null
+                        ? meterRegistryProvider.getIfAvailable(SimpleMeterRegistry::new)
+                        : new SimpleMeterRegistry());
+    }
+
+    public TenantPortalController(
+            TenantBrandingStore brandingStore,
+            boolean portalEnabled,
+            MeterRegistry meterRegistry) {
         this.brandingStore = Objects.requireNonNull(brandingStore, "brandingStore must not be null");
+        this.portalEnabled = portalEnabled;
+        MeterRegistry registry = meterRegistry != null ? meterRegistry : new SimpleMeterRegistry();
+        this.renderCounter = Counter.builder(METRIC_PORTAL_RENDER)
+                .description("Tenant-scoped branded consent portal renders")
+                .register(registry);
     }
 
     @GetMapping(value = "/portal/{tenantId}", produces = MediaType.TEXT_HTML_VALUE)
     @ResponseBody
     public ResponseEntity<String> renderTenantPortal(@PathVariable String tenantId) {
+        if (!portalEnabled) {
+            throw new DecisionApiException(
+                    HttpStatus.SERVICE_UNAVAILABLE,
+                    CODE_PORTAL_DISABLED,
+                    "Tenant consent portal is disabled via configuration");
+        }
         String normalizedTenant = TenantBrandingStore.normalizeAndValidateTenantId(tenantId);
         TenantBranding branding = brandingStore.findByTenantId(normalizedTenant)
                 .orElseThrow(() -> new DecisionApiException(
@@ -40,9 +79,14 @@ public class TenantPortalController {
                         TenantBrandingController.CODE_TENANT_BRANDING_NOT_FOUND,
                         "Portal branding not configured for tenant: " + normalizedTenant));
         String html = buildPortalHtml(branding);
+        renderCounter.increment();
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
                 .header("Content-Security-Policy", CSP_POLICY)
+                .header("X-Content-Type-Options", "nosniff")
+                .header("Referrer-Policy", "no-referrer")
+                .header("X-Frame-Options", "DENY")
+                .header(DecisionController.HEADER_TENANT_ID, normalizedTenant)
                 .contentType(MediaType.TEXT_HTML)
                 .body(html);
     }

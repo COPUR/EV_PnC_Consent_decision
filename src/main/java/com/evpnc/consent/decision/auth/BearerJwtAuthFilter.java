@@ -252,22 +252,28 @@ public class BearerJwtAuthFilter extends OncePerRequestFilter {
         if (uri.contains("/projections")) {
             return "consent:projections:write";
         }
+        if (isTenantPath(uri)) {
+            return "GET".equalsIgnoreCase(method)
+                    ? "consent:tenants:read"
+                    : "consent:tenants:write";
+        }
         if (uri.contains("/grants") && "GET".equalsIgnoreCase(method)) {
             return "consent:receipts:read";
         }
         if (uri.contains("/grants")) {
             return "consent:grants:write";
         }
-        if (uri.contains("/tenants") && "GET".equalsIgnoreCase(method)) {
-            return "consent:tenants:read";
-        }
-        if (uri.contains("/tenants")) {
-            return "consent:tenants:write";
-        }
         if (uri.contains("/sessions")) {
             return "consent:decisions:evaluate";
         }
         return null;
+    }
+
+    private static boolean isTenantPath(String uri) {
+        return "/v1/tenants".equals(uri)
+                || uri.startsWith("/v1/tenants/")
+                || "/api/v1/tenants".equals(uri)
+                || uri.startsWith("/api/v1/tenants/");
     }
 
     private void writeProblem(

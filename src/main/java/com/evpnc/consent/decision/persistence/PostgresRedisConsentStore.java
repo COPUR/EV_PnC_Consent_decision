@@ -50,6 +50,7 @@ public class PostgresRedisConsentStore {
     }
 
     private static final int REDIS_TIMEOUT_MS = 250;
+    private static final int MAX_TENANT_GRANTS_LIMIT = 500;
 
     private static final String DEBIT_SPEND_CAP_LUA =
             "local cap = tonumber(redis.call('GET', KEYS[1])); "
@@ -339,16 +340,34 @@ public class PostgresRedisConsentStore {
             return List.of();
         }
         String normalizedTenant = tenantId.trim().toLowerCase(Locale.ROOT);
+        if (!databaseUrl.isBlank()) {
+            String sql = "SELECT grant_id, mandate_id, tenant_id, version, driver_ref, hub_id, purposes, "
+                    + "data_categories, status, safeguard_id, emaid, spend_cap_minor, receipt_jws, "
+                    + "granted_at, expires_at, revoked_at, updated_at "
+                    + "FROM consent_grants WHERE tenant_id = ? ORDER BY grant_id ASC LIMIT ?";
+            try (Connection conn = openConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setString(1, normalizedTenant);
+                ps.setInt(2, MAX_TENANT_GRANTS_LIMIT);
+                List<GrantRecord> rows = new java.util.ArrayList<>();
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        rows.add(mapGrantRecord(rs));
+                    }
+                }
+                return List.copyOf(rows);
+            } catch (SQLException ex) {
+                throw new IllegalStateException("Failed querying tenant consent grants in PostgreSQL", ex);
+            }
+        }
         return grantRecords.values().stream()
                 .filter(record -> normalizedTenant.equals(record.projection().tenantId()))
                 .sorted(java.util.Comparator.comparing(r -> r.projection().grantId()))
+                .limit(MAX_TENANT_GRANTS_LIMIT)
                 .toList();
     }
 
     public void clearInMemory() {
-        grantRecords.clear();
-        spendCapCache.clear();
-        spentCache.clear();
+        clearLocal();
     }
 
     public Optional<GrantRecord> findActiveGrant(
@@ -490,32 +509,37 @@ public class PostgresRedisConsentStore {
             try (Statement st = conn.createStatement();
                     ResultSet rs = st.executeQuery("SELECT * FROM consent_grants")) {
                 while (rs.next()) {
-                    GrantProjection g = new GrantProjection(
-                            rs.getObject("grant_id", UUID.class),
-                            rs.getString("tenant_id"),
-                            rs.getLong("version"),
-                            rs.getString("driver_ref"),
-                            rs.getString("hub_id"),
-                            splitCsv(rs.getString("purposes")),
-                            splitCsv(rs.getString("data_categories")),
-                            GrantStatus.valueOf(rs.getString("status")),
-                            rs.getObject("safeguard_id", UUID.class),
-                            toInstant(rs.getTimestamp("granted_at")),
-                            toInstant(rs.getTimestamp("expires_at")),
-                            toInstant(rs.getTimestamp("revoked_at")),
-                            toInstant(rs.getTimestamp("updated_at")));
-                    readModelStore.upsertGrant(g);
-                    grantRecords.put(g.grantId(), new GrantRecord(
-                            g,
-                            rs.getString("mandate_id"),
-                            rs.getString("emaid"),
-                            rs.getLong("spend_cap_minor"),
-                            rs.getString("receipt_jws")));
+                    GrantRecord rec = mapGrantRecord(rs);
+                    readModelStore.upsertGrant(rec.projection());
+                    grantRecords.put(rec.projection().grantId(), rec);
                 }
             }
         } catch (SQLException ex) {
             throw new IllegalStateException("Failed hydrating consent read model from PostgreSQL", ex);
         }
+    }
+
+    private static GrantRecord mapGrantRecord(ResultSet rs) throws SQLException {
+        GrantProjection g = new GrantProjection(
+                rs.getObject("grant_id", UUID.class),
+                rs.getString("tenant_id"),
+                rs.getLong("version"),
+                rs.getString("driver_ref"),
+                rs.getString("hub_id"),
+                splitCsv(rs.getString("purposes")),
+                splitCsv(rs.getString("data_categories")),
+                GrantStatus.valueOf(rs.getString("status")),
+                rs.getObject("safeguard_id", UUID.class),
+                toInstant(rs.getTimestamp("granted_at")),
+                toInstant(rs.getTimestamp("expires_at")),
+                toInstant(rs.getTimestamp("revoked_at")),
+                toInstant(rs.getTimestamp("updated_at")));
+        return new GrantRecord(
+                g,
+                rs.getString("mandate_id"),
+                rs.getString("emaid"),
+                rs.getLong("spend_cap_minor"),
+                rs.getString("receipt_jws"));
     }
 
     private void persistRedisRevocationMarker(GrantProjection revokedGrant) {

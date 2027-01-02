@@ -117,8 +117,12 @@ class SecurityAndOriginUnitTest {
         String pbkdf2Hash = LocalOidcIssuerService.hashPasswordPbkdf2("secret");
         assertThat(LocalOidcIssuerService.verifyPassword("secret", pbkdf2Hash)).isTrue();
         assertThat(LocalOidcIssuerService.verifyPassword("wrong", pbkdf2Hash)).isFalse();
+        assertThat(LocalOidcIssuerService.verifyPassword(null, pbkdf2Hash)).isFalse();
+        assertThat(LocalOidcIssuerService.verifyPassword("secret", "")).isFalse();
         assertThat(LocalOidcIssuerService.verifyPassword("secret", "deadbeef")).isFalse();
         assertThat(LocalOidcIssuerService.verifyPassword("secret", "pbkdf2:1000:00:00")).isFalse();
+        assertThat(LocalOidcIssuerService.verifyPassword("secret", "pbkdf2:120000:00:00")).isFalse();
+        assertThat(LocalOidcIssuerService.verifyPassword("secret", "pbkdf2:notnum:00:00")).isFalse();
 
         LocalOidcIssuerService persistent = new LocalOidcIssuerService(
                 "local-issuer",
@@ -131,6 +135,24 @@ class SecurityAndOriginUnitTest {
                 600L,
                 clock);
         String kid1 = persistent.publicRsaKey().getKeyID();
+        assertThat(persistent.jwkSetJson()).containsKey("keys");
+        assertThat(persistent.authenticateAndIssue("wrong-user", "secret", null, "http://localhost")).isEmpty();
+        assertThat(persistent.authenticateAndIssue("operator", "wrong", null, "http://localhost")).isEmpty();
+        assertThat(persistent.authenticateAndIssue("operator", "secret", " ", "http://localhost")).isPresent();
+
+        LocalOidcIssuerService externalMode = new LocalOidcIssuerService(
+                "external-oidc",
+                "production",
+                "https://consent.example.com",
+                "evpnc-consent-decision",
+                "operator",
+                "",
+                "",
+                600L,
+                clock);
+        assertThat(externalMode.isLocalIssuerEnabled()).isFalse();
+        assertThat(externalMode.authenticateAndIssue("operator", "secret", "emsp-alpha", "https://consent.example.com"))
+                .isEmpty();
 
         LocalOidcIssuerService reloaded = new LocalOidcIssuerService(
                 "local-issuer",

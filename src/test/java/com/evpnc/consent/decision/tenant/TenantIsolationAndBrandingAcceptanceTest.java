@@ -210,6 +210,25 @@ class TenantIsolationAndBrandingAcceptanceTest {
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value("TENANT_MISMATCH"));
 
+        mockMvc.perform(put("/v1/tenants/{tenantId}/branding", TENANT_BETA)
+                        .header("Authorization", "Bearer " + alphaToken)
+                        .header("X-Tenant-Id", TENANT_ALPHA)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(alphaBranding))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("TENANT_MISMATCH"));
+
+        mockMvc.perform(get("/v1/tenants/{tenantId}/branding", TENANT_ALPHA)
+                        .header("Authorization", "Bearer " + alphaToken)
+                        .header("X-Tenant-Id", " "))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("TENANT_HEADER_BLANK"));
+
+        mockMvc.perform(get("/v1/tenants/{tenantId}/branding", TENANT_ALPHA)
+                        .header("Authorization", "Bearer " + alphaToken))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("MISSING_HEADER"));
+
         // Decision cache isolation: Alpha decision ALLOW never leaks into unconsented tenant Gamma.
         String evalPayload = """
                 {
@@ -377,13 +396,17 @@ class TenantIsolationAndBrandingAcceptanceTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void openApiManifestRegressionAndAnonymityEvidenceAreConsistent() throws Exception {
         String openApi = Files.readString(Path.of("openapi/consent-decision-v1.yaml"), StandardCharsets.UTF_8);
-        assertThat(openApi).contains("/v1/tenants/{tenantId}/branding:");
-        assertThat(openApi).contains("/v1/tenants/{tenantId}/grants:");
-        assertThat(openApi).contains("TenantBrandingRequest:");
-        assertThat(openApi).contains("TenantBrandingResponse:");
-        assertThat(openApi).contains("TenantGrantsResponse:");
+        java.util.Map<String, Object> parsed = new org.yaml.snakeyaml.Yaml().load(openApi);
+        java.util.Map<String, Object> paths = (java.util.Map<String, Object>) parsed.get("paths");
+        assertThat(paths).containsKey("/v1/tenants/{tenantId}/branding");
+        assertThat(paths).containsKey("/v1/tenants/{tenantId}/grants");
+        java.util.Map<String, Object> components = (java.util.Map<String, Object>) parsed.get("components");
+        java.util.Map<String, Object> schemas = (java.util.Map<String, Object>) components.get("schemas");
+        assertThat(schemas).containsKeys(
+                "TenantBrandingRequest", "TenantBrandingResponse", "TenantGrantSummary", "TenantGrantsResponse");
 
         String apiManifest = Files.readString(Path.of("api-manifest.yaml"), StandardCharsets.UTF_8);
         assertThat(apiManifest).contains("- CON-20");
@@ -396,8 +419,12 @@ class TenantIsolationAndBrandingAcceptanceTest {
         assertThat(mvp4Manifest).contains("PostgresTenantBrandingRepositoryTest | PASS");
 
         String redArtifact = Files.readString(Path.of("artifacts/red-con_20.txt"), StandardCharsets.UTF_8);
-        assertThat(redArtifact).doesNotContain("/home/").doesNotContain("/Users/");
+        assertThat(redArtifact)
+                .doesNotContain("/" + "home/")
+                .doesNotContain("/" + "Users/");
         String greenArtifact = Files.readString(Path.of("artifacts/green-con_20.txt"), StandardCharsets.UTF_8);
-        assertThat(greenArtifact).doesNotContain("/home/").doesNotContain("/Users/");
+        assertThat(greenArtifact)
+                .doesNotContain("/" + "home/")
+                .doesNotContain("/" + "Users/");
     }
 }

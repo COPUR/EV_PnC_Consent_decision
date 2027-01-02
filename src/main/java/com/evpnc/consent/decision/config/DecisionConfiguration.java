@@ -15,6 +15,10 @@ import com.evpnc.consent.decision.persistence.PostgresRedisConsentStore;
 import com.evpnc.consent.decision.projection.ConsentReadModelStore;
 import com.evpnc.consent.decision.service.ConsentDecisionService;
 import com.evpnc.consent.decision.shared.CommandIdempotencyCache;
+import com.evpnc.consent.decision.tenant.InMemoryTenantBrandingRepository;
+import com.evpnc.consent.decision.tenant.PostgresTenantBrandingRepository;
+import com.evpnc.consent.decision.tenant.TenantBrandingRepository;
+import com.evpnc.consent.decision.tenant.TenantBrandingStore;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Clock;
@@ -200,5 +204,40 @@ public class DecisionConfiguration {
                 decisionClock);
         cache.attachL2(l2);
         return l2;
+    }
+
+    @Bean(destroyMethod = "close")
+    public TenantBrandingRepository tenantBrandingRepository(
+            @Value("${evpnc.storage.database-url:}") String url,
+            @Value("${evpnc.storage.database-user:}") String user,
+            @Value("${evpnc.storage.database-password:}") String pass,
+            @Value("${evpnc.storage.database-required:false}") boolean required,
+            @Value("${evpnc.app.env-profile:local}") String envProfile,
+            @Value("${evpnc.tenant.branding.max-entries:10000}") int maxEntries) {
+        if (url == null || url.isBlank()) {
+            boolean prodProfile = envProfile != null
+                    && ("production".equalsIgnoreCase(envProfile.trim())
+                            || "prod".equalsIgnoreCase(envProfile.trim()));
+            if (required || prodProfile) {
+                throw new IllegalStateException(
+                        "DATABASE_URL is required for durable multi-tenant branding storage");
+            }
+            return new InMemoryTenantBrandingRepository(maxEntries);
+        }
+        PostgresTenantBrandingRepository repo = createPostgresTenantBrandingRepository(url, user, pass);
+        repo.initializeSchema();
+        return repo;
+    }
+
+    protected PostgresTenantBrandingRepository createPostgresTenantBrandingRepository(
+            String url,
+            String user,
+            String pass) {
+        return new PostgresTenantBrandingRepository(url, user, pass);
+    }
+
+    @Bean
+    public TenantBrandingStore tenantBrandingStore(TenantBrandingRepository repository) {
+        return new TenantBrandingStore(repository);
     }
 }

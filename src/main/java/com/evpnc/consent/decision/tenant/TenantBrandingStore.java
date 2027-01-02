@@ -6,26 +6,37 @@ import java.time.Instant;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import org.springframework.http.HttpStatus;
-import org.springframework.stereotype.Component;
 
 /**
  * Thread-safe, fail-closed, tenant-isolated store for per-eMSP portal branding ({@code RC-TEN-002}).
- * Rejects invalid branding inputs before mutating state and preserves idempotency on identical upserts.
+ * Rejects invalid branding inputs before mutating state and delegates persistence to a durable
+ * {@link TenantBrandingRepository} while preserving idempotency on identical upserts.
  */
-@Component
 public class TenantBrandingStore {
 
     public static final String CODE_INVALID_BRANDING = "INVALID_BRANDING_CONFIG";
     public static final String CODE_INVALID_TENANT_ID = "INVALID_TENANT_ID";
+    public static final int DEFAULT_MAX_ENTRIES = 10_000;
 
+    private static final int MAX_DISPLAY_NAME_LENGTH = 120;
+    private static final int MAX_URL_LENGTH = 512;
+    private static final int MAX_EMAIL_LENGTH = 254;
     private static final Pattern TENANT_ID_PATTERN = Pattern.compile("^[a-z0-9][a-z0-9-]{1,62}$");
     private static final Pattern HEX_COLOR_PATTERN = Pattern.compile("^#[0-9A-Fa-f]{6}$");
-    private static final Pattern EMAIL_PATTERN = Pattern.compile("^[^\\s@<>\"']+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$");
+    private static final Pattern EMAIL_PATTERN = Pattern.compile(
+            "^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*\\.[A-Za-z]{2,}$");
 
-    private final ConcurrentHashMap<String, TenantBranding> brandingByTenant = new ConcurrentHashMap<>();
+    private final TenantBrandingRepository repository;
+
+    public TenantBrandingStore() {
+        this(new InMemoryTenantBrandingRepository(DEFAULT_MAX_ENTRIES));
+    }
+
+    public TenantBrandingStore(TenantBrandingRepository repository) {
+        this.repository = Objects.requireNonNull(repository, "repository must not be null");
+    }
 
     public TenantBranding upsert(String rawTenantId, TenantBrandingRequest request, Instant now) {
         String tenantId = normalizeAndValidateTenantId(rawTenantId);
@@ -52,24 +63,7 @@ public class TenantBrandingStore {
                 1L,
                 now);
 
-        return brandingByTenant.compute(tenantId, (key, existing) -> {
-            if (existing == null) {
-                return candidate;
-            }
-            if (existing.hasSameAttributes(candidate)) {
-                return existing;
-            }
-            return new TenantBranding(
-                    tenantId,
-                    displayName,
-                    primaryColor,
-                    accentColor,
-                    logoUrl,
-                    supportEmail,
-                    legalNoticeUrl,
-                    existing.version() + 1L,
-                    now);
-        });
+        return repository.upsert(candidate);
     }
 
     public Optional<TenantBranding> findByTenantId(String rawTenantId) {
@@ -77,15 +71,15 @@ public class TenantBrandingStore {
             return Optional.empty();
         }
         String normalized = rawTenantId.trim().toLowerCase(Locale.ROOT);
-        return Optional.ofNullable(brandingByTenant.get(normalized));
+        return repository.findByTenantId(normalized);
     }
 
     public int count() {
-        return brandingByTenant.size();
+        return repository.count();
     }
 
     public void clear() {
-        brandingByTenant.clear();
+        repository.clear();
     }
 
     public static String normalizeAndValidateTenantId(String rawTenantId) {
@@ -108,11 +102,11 @@ public class TenantBrandingStore {
             throw invalidBranding("displayName is required");
         }
         String trimmed = value.trim();
-        if (trimmed.length() > 120) {
+        if (trimmed.length() > MAX_DISPLAY_NAME_LENGTH) {
             throw invalidBranding("displayName must not exceed 120 characters");
         }
-        if (trimmed.indexOf('<') >= 0 || trimmed.indexOf('>') >= 0) {
-            throw invalidBranding("displayName must not contain HTML angle brackets");
+        if (trimmed.indexOf('<') >= 0 || trimmed.indexOf('>') >= 0 || containsControlChar(trimmed)) {
+            throw invalidBranding("displayName must not contain HTML angle brackets or control characters");
         }
         return trimmed;
     }
@@ -132,14 +126,20 @@ public class TenantBrandingStore {
             return null;
         }
         String trimmed = value.trim();
+        if (trimmed.length() > MAX_URL_LENGTH || containsControlChar(trimmed)) {
+            throw invalidBranding(field + " exceeds maximum length or contains control characters");
+        }
         URI uri;
         try {
             uri = URI.create(trimmed);
         } catch (IllegalArgumentException ex) {
             throw invalidBranding(field + " is not a valid URI");
         }
-        if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null || uri.getHost().isBlank()) {
-            throw invalidBranding(field + " must be an absolute https:// URL");
+        if (!"https".equalsIgnoreCase(uri.getScheme())
+                || uri.getHost() == null
+                || uri.getHost().isBlank()
+                || uri.getUserInfo() != null) {
+            throw invalidBranding(field + " must be an absolute https:// URL without embedded credentials");
         }
         return trimmed;
     }
@@ -149,10 +149,22 @@ public class TenantBrandingStore {
             throw invalidBranding("supportEmail is required");
         }
         String trimmed = value.trim();
-        if (!EMAIL_PATTERN.matcher(trimmed).matches()) {
+        if (trimmed.length() > MAX_EMAIL_LENGTH
+                || containsControlChar(trimmed)
+                || trimmed.contains("..")
+                || !EMAIL_PATTERN.matcher(trimmed).matches()) {
             throw invalidBranding("supportEmail must be a valid email address");
         }
         return trimmed;
+    }
+
+    private static boolean containsControlChar(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            if (Character.isISOControl(value.charAt(i))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static DecisionApiException invalidBranding(String detail) {
