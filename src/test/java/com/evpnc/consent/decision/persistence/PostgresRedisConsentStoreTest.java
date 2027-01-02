@@ -100,6 +100,11 @@ class PostgresRedisConsentStoreTest {
         assertThat(executedSql.getLast()).contains("FROM consent_grants WHERE tenant_id = ?");
         assertThat(executedSql.getLast()).contains("LIMIT ?");
         assertThat(store.findGrantsByTenant(" ")).isEmpty();
+
+        // Fail-closed defense-in-depth: if PostgreSQL ever returns a row for another tenant, reject it.
+        assertThatThrownBy(() -> store.findGrantsByTenant("emsp-other"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Cross-tenant");
     }
 
     @Test

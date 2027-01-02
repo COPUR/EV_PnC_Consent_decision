@@ -125,8 +125,37 @@ class TenantBrandingStoreTest {
                         "https://cdn.alpha.example/logo.png", "ops@..example.com", null), now))
                 .isInstanceOf(DecisionApiException.class);
 
+        // CON-94: reject loopback, link-local metadata, wildcard, single-label internal hosts, and malformed emails.
+        for (String unsafeUrl : java.util.List.of(
+                "https://localhost/logo.svg",
+                "https://sub.localhost/logo.svg",
+                "https://127.0.0.1/logo.svg",
+                "https://[::1]/logo.svg",
+                "https://0.0.0.0/logo.svg",
+                "https://169.254.169.254/latest/meta-data",
+                "https://postgres/logo.svg",
+                "https://cdn.alpha.example/logo\\evil.svg")) {
+            assertThatThrownBy(() -> brandingStore.upsert("emsp-alpha",
+                    new TenantBrandingRequest("Alpha", "#0A4D68", "#05BFDB",
+                            unsafeUrl, "a@a.example", null), now))
+                    .as("Expected rejection for unsafe URL: %s", unsafeUrl)
+                    .isInstanceOf(DecisionApiException.class);
+        }
+        for (String badEmail : java.util.List.of(
+                ".ops@alpha.example",
+                "ops.@alpha.example",
+                "ops@-alpha.example",
+                "ops@alpha-.example")) {
+            assertThatThrownBy(() -> brandingStore.upsert("emsp-alpha",
+                    new TenantBrandingRequest("Alpha", "#0A4D68", "#05BFDB",
+                            "https://cdn.alpha.example/logo.png", badEmail, null), now))
+                    .as("Expected rejection for malformed email: %s", badEmail)
+                    .isInstanceOf(DecisionApiException.class);
+        }
+
         assertThat(brandingStore.count()).isZero();
         assertThat(brandingStore.findByTenantId(" ")).isEmpty();
+        assertThat(brandingStore.findByTenantId("BAD_TENANT!")).isEmpty();
     }
 
     @Test
@@ -136,10 +165,16 @@ class TenantBrandingStoreTest {
                 .orElseThrow()
                 .accessToken();
 
-        // Unprovisioned portal fails closed with 404.
-        mockMvc.perform(get("/portal/{tenantId}", "emsp-delta"))
+        // Unprovisioned portal fails closed with 404 even when browser sends Accept: text/html.
+        mockMvc.perform(get("/portal/{tenantId}", "emsp-delta")
+                        .header("Accept", "text/html"))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.code").value("TENANT_BRANDING_NOT_FOUND"));
+
+        // Invalid portal tenantId fails closed with 400 INVALID_TENANT_ID.
+        mockMvc.perform(get("/portal/{tenantId}", "BAD_TENANT!"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_TENANT_ID"));
 
         String payload = """
                 {
@@ -164,11 +199,15 @@ class TenantBrandingStoreTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.primaryColor").value("#112233"));
 
-        String html = mockMvc.perform(get("/portal/{tenantId}", "emsp-delta"))
+        var portalRes = mockMvc.perform(get("/portal/{tenantId}", "emsp-delta"))
                 .andExpect(status().isOk())
                 .andReturn()
-                .getResponse()
-                .getContentAsString();
+                .getResponse();
+        assertThat(portalRes.getContentType()).contains("text/html").containsIgnoringCase("UTF-8");
+        assertThat(portalRes.getHeader("Content-Security-Policy"))
+                .contains("base-uri 'none'")
+                .contains("form-action 'none'");
+        String html = portalRes.getContentAsString();
         assertThat(html).contains("Delta &amp; &#39;Volt&#39; &quot;EV&quot;");
     }
 }

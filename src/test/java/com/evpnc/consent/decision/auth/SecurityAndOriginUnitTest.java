@@ -268,6 +268,87 @@ class SecurityAndOriginUnitTest {
                     .isEqualTo(403);
             assertThat(invokeFilter(filter, "POST", "/v1/decisions/evaluate/tenants", tenantWriteOnly).getStatus())
                     .isEqualTo(403);
+
+            // CON-94: tenant IDs containing "decisions" or "projections", matrix params, and HEAD requests
+            // must still resolve exact tenant scopes and never bypass via substring matching.
+            String decisionsScopeOnly = signToken(remoteKey, "https://issuer.local", "evpnc-consent-decision",
+                    now.minusSeconds(10), now.plusSeconds(300), "consent:decisions:evaluate");
+            String projectionsScopeOnly = signToken(remoteKey, "https://issuer.local", "evpnc-consent-decision",
+                    now.minusSeconds(10), now.plusSeconds(300), "consent:projections:write");
+            String decisionsTenantRead = signTokenForTenant(remoteKey, "https://issuer.local",
+                    "evpnc-consent-decision", now.minusSeconds(10), now.plusSeconds(300),
+                    "decisions", "consent:tenants:read");
+            String decisionsTenantWrite = signTokenForTenant(remoteKey, "https://issuer.local",
+                    "evpnc-consent-decision", now.minusSeconds(10), now.plusSeconds(300),
+                    "decisions", "consent:tenants:write");
+            String decisionsEvalForDecisionsTenant = signTokenForTenant(remoteKey, "https://issuer.local",
+                    "evpnc-consent-decision", now.minusSeconds(10), now.plusSeconds(300),
+                    "decisions", "consent:decisions:evaluate");
+            String projectionsWriteForProjTenant = signTokenForTenant(remoteKey, "https://issuer.local",
+                    "evpnc-consent-decision", now.minusSeconds(10), now.plusSeconds(300),
+                    "projections", "consent:projections:write");
+
+            assertThat(invokeFilterWithTenant(filter, "PUT", "/v1/tenants/decisions/branding",
+                    decisionsEvalForDecisionsTenant, "decisions").getStatus())
+                    .isEqualTo(403);
+            assertThat(invokeFilterWithTenant(filter, "GET", "/v1/tenants/decisions/grants",
+                    decisionsEvalForDecisionsTenant, "decisions").getStatus())
+                    .isEqualTo(403);
+            assertThat(invokeFilterWithTenant(filter, "PUT", "/v1/tenants/projections/branding",
+                    projectionsWriteForProjTenant, "projections").getStatus())
+                    .isEqualTo(403);
+            assertThat(invokeFilterWithTenant(filter, "GET", "/v1/tenants/decisions/grants",
+                    decisionsTenantRead, "decisions").getStatus())
+                    .isEqualTo(200);
+            assertThat(invokeFilterWithTenant(filter, "PUT", "/v1/tenants/decisions/branding",
+                    decisionsTenantWrite, "decisions").getStatus())
+                    .isEqualTo(200);
+            assertThat(invokeFilter(filter, "HEAD", "/v1/tenants/tr-evpnc-emsp-01/branding", tenantReadOnly)
+                    .getStatus())
+                    .isEqualTo(200);
+            assertThat(invokeFilter(filter, "GET", "/v1/tenants;v=1/tr-evpnc-emsp-01;k=2/grants", receiptsReadOnly)
+                    .getStatus())
+                    .isEqualTo(403);
+            assertThat(invokeFilter(filter, "GET", "/v1/tenants;v=1/tr-evpnc-emsp-01;k=2/grants", tenantReadOnly)
+                    .getStatus())
+                    .isEqualTo(200);
+            assertThat(invokeFilter(filter, "PUT", "/v1/tenants/decisions-emsp/branding", decisionsScopeOnly)
+                    .getStatus())
+                    .isEqualTo(403);
+            assertThat(invokeFilter(filter, "GET", "/v1/tenants/projections-emsp/grants", projectionsScopeOnly)
+                    .getStatus())
+                    .isEqualTo(403);
+
+            // CON-94: cross-tenant path access fails closed at auth filter even when X-Tenant-Id header is omitted.
+            MockHttpServletRequest crossTenantNoHeader = new MockHttpServletRequest(
+                    "GET", "/v1/tenants/emsp-other/branding");
+            crossTenantNoHeader.addHeader("Authorization", "Bearer " + tenantReadOnly);
+            MockHttpServletResponse crossTenantNoHeaderRes = new MockHttpServletResponse();
+            filter.doFilter(crossTenantNoHeader, crossTenantNoHeaderRes, new MockFilterChain());
+            assertThat(crossTenantNoHeaderRes.getStatus()).isEqualTo(403);
+            assertThat(crossTenantNoHeaderRes.getContentAsString()).contains("TENANT_MISMATCH");
+
+            SignedJWT missingTenantReadJwt = new SignedJWT(
+                    new JWSHeader.Builder(JWSAlgorithm.RS256)
+                            .keyID(remoteKey.getKeyID())
+                            .type(JOSEObjectType.JWT)
+                            .build(),
+                    new JWTClaimsSet.Builder()
+                            .issuer("https://issuer.local")
+                            .subject("operator")
+                            .audience("evpnc-consent-decision")
+                            .notBeforeTime(Date.from(now.minusSeconds(10)))
+                            .expirationTime(Date.from(now.plusSeconds(300)))
+                            .claim("scope", "consent:tenants:read")
+                            .build());
+            missingTenantReadJwt.sign(new RSASSASigner(remoteKey));
+            MockHttpServletRequest missingClaimReq = new MockHttpServletRequest(
+                    "GET", "/v1/tenants/tr-evpnc-emsp-01/branding");
+            missingClaimReq.addHeader("Authorization", "Bearer " + missingTenantReadJwt.serialize());
+            MockHttpServletResponse missingClaimRes = new MockHttpServletResponse();
+            filter.doFilter(missingClaimReq, missingClaimRes, new MockFilterChain());
+            assertThat(missingClaimRes.getStatus()).isEqualTo(403);
+            assertThat(missingClaimRes.getContentAsString()).contains("TENANT_MISMATCH");
         } finally {
             jwksServer.stop(0);
         }
@@ -350,9 +431,18 @@ class SecurityAndOriginUnitTest {
             String method,
             String path,
             String token) throws Exception {
+        return invokeFilterWithTenant(filter, method, path, token, "tr-evpnc-emsp-01");
+    }
+
+    private static MockHttpServletResponse invokeFilterWithTenant(
+            BearerJwtAuthFilter filter,
+            String method,
+            String path,
+            String token,
+            String tenantId) throws Exception {
         MockHttpServletRequest req = new MockHttpServletRequest(method, path);
         req.addHeader("Authorization", "Bearer " + token);
-        req.addHeader("X-Tenant-Id", "tr-evpnc-emsp-01");
+        req.addHeader("X-Tenant-Id", tenantId);
         MockHttpServletResponse res = new MockHttpServletResponse();
         filter.doFilter(req, res, new MockFilterChain());
         return res;
@@ -365,6 +455,17 @@ class SecurityAndOriginUnitTest {
             Instant nbf,
             Instant exp,
             String scope) throws Exception {
+        return signTokenForTenant(key, issuer, audience, nbf, exp, "tr-evpnc-emsp-01", scope);
+    }
+
+    private static String signTokenForTenant(
+            RSAKey key,
+            String issuer,
+            String audience,
+            Instant nbf,
+            Instant exp,
+            String tenantId,
+            String scope) throws Exception {
         SignedJWT jwt = new SignedJWT(
                 new JWSHeader.Builder(JWSAlgorithm.RS256)
                         .keyID(key.getKeyID())
@@ -376,7 +477,7 @@ class SecurityAndOriginUnitTest {
                         .audience(audience)
                         .notBeforeTime(Date.from(nbf))
                         .expirationTime(Date.from(exp))
-                        .claim("tenant_id", "tr-evpnc-emsp-01")
+                        .claim("tenant_id", tenantId)
                         .claim("scope", scope)
                         .build());
         jwt.sign(new RSASSASigner(key));

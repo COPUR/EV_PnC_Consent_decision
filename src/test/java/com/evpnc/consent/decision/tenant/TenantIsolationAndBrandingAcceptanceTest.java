@@ -117,6 +117,8 @@ class TenantIsolationAndBrandingAcceptanceTest {
                         .content(alphaBranding))
                 .andExpect(status().isOk())
                 .andExpect(header().string("X-Tenant-Id", TENANT_ALPHA))
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(header().string("Vary", "Authorization, X-Tenant-Id"))
                 .andExpect(jsonPath("$.tenantId").value(TENANT_ALPHA))
                 .andExpect(jsonPath("$.displayName").value("Alpha Charge Mobility"))
                 .andExpect(jsonPath("$.primaryColor").value("#0A4D68"))
@@ -184,11 +186,13 @@ class TenantIsolationAndBrandingAcceptanceTest {
                         .content(grantPayload.formatted(betaSafeguardId, "TR*BET*C0001*1")))
                 .andExpect(status().isCreated());
 
-        // Tenant Alpha grant listing returns ONLY Tenant Alpha grants (RC-TEN-001).
+        // Tenant Alpha grant listing returns ONLY Tenant Alpha grants (RC-TEN-001) with no-store cache headers.
         MvcResult grantsResult = mockMvc.perform(get("/v1/tenants/{tenantId}/grants", TENANT_ALPHA)
                         .header("Authorization", "Bearer " + alphaToken)
                         .header("X-Tenant-Id", TENANT_ALPHA))
                 .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(header().string("Vary", "Authorization, X-Tenant-Id"))
                 .andExpect(jsonPath("$.tenantId").value(TENANT_ALPHA))
                 .andExpect(jsonPath("$.grants.length()").value(1))
                 .andExpect(jsonPath("$.grants[0].tenantId").value(TENANT_ALPHA))
@@ -217,6 +221,30 @@ class TenantIsolationAndBrandingAcceptanceTest {
                         .content(alphaBranding))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value("TENANT_MISMATCH"));
+
+        // Cross-tenant access without X-Tenant-Id also fails closed 403 TENANT_MISMATCH.
+        mockMvc.perform(get("/v1/tenants/{tenantId}/branding", TENANT_BETA)
+                        .header("Authorization", "Bearer " + alphaToken))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("TENANT_MISMATCH"));
+
+        // Malformed JSON and unsupported HTTP methods produce RFC 9457 ProblemDetail with correlationId.
+        mockMvc.perform(put("/v1/tenants/{tenantId}/branding", TENANT_ALPHA)
+                        .header("Authorization", "Bearer " + alphaToken)
+                        .header("X-Tenant-Id", TENANT_ALPHA)
+                        .header("X-Correlation-Id", "corr-con94-malformed")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{not-valid-json"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_JSON"))
+                .andExpect(jsonPath("$.correlationId").value("corr-con94-malformed"));
+
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .delete("/v1/tenants/{tenantId}/branding", TENANT_ALPHA)
+                        .header("Authorization", "Bearer " + alphaToken)
+                        .header("X-Tenant-Id", TENANT_ALPHA))
+                .andExpect(status().isMethodNotAllowed())
+                .andExpect(jsonPath("$.code").value("METHOD_NOT_ALLOWED"));
 
         mockMvc.perform(get("/v1/tenants/{tenantId}/branding", TENANT_ALPHA)
                         .header("Authorization", "Bearer " + alphaToken)
@@ -403,6 +431,18 @@ class TenantIsolationAndBrandingAcceptanceTest {
         java.util.Map<String, Object> paths = (java.util.Map<String, Object>) parsed.get("paths");
         assertThat(paths).containsKey("/v1/tenants/{tenantId}/branding");
         assertThat(paths).containsKey("/v1/tenants/{tenantId}/grants");
+        java.util.Map<String, Object> brandingPath =
+                (java.util.Map<String, Object>) paths.get("/v1/tenants/{tenantId}/branding");
+        assertThat((java.util.Map<String, Object>) ((java.util.Map<String, Object>) brandingPath.get("put"))
+                .get("responses")).containsKeys("200", "400", "401", "403", "409", "503");
+        assertThat((java.util.Map<String, Object>) ((java.util.Map<String, Object>) brandingPath.get("post"))
+                .get("responses")).containsKeys("200", "400", "401", "403", "409", "503");
+        assertThat((java.util.Map<String, Object>) ((java.util.Map<String, Object>) brandingPath.get("get"))
+                .get("responses")).containsKeys("200", "400", "401", "403", "404");
+        java.util.Map<String, Object> grantsPath =
+                (java.util.Map<String, Object>) paths.get("/v1/tenants/{tenantId}/grants");
+        assertThat((java.util.Map<String, Object>) ((java.util.Map<String, Object>) grantsPath.get("get"))
+                .get("responses")).containsKeys("200", "400", "401", "403");
         java.util.Map<String, Object> components = (java.util.Map<String, Object>) parsed.get("components");
         java.util.Map<String, Object> schemas = (java.util.Map<String, Object>) components.get("schemas");
         assertThat(schemas).containsKeys(
@@ -411,6 +451,7 @@ class TenantIsolationAndBrandingAcceptanceTest {
         String apiManifest = Files.readString(Path.of("api-manifest.yaml"), StandardCharsets.UTF_8);
         assertThat(apiManifest).contains("- CON-20");
         assertThat(apiManifest).contains("- CON-93");
+        assertThat(apiManifest).contains("- CON-94");
 
         String mvp4Manifest = Files.readString(Path.of("regression/MVP-4.manifest"), StandardCharsets.UTF_8);
         assertThat(mvp4Manifest).contains("CON-20 | features/backlog/con_20.feature");

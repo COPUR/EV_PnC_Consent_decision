@@ -80,5 +80,39 @@ class ConsentReadModelStoreTest {
         assertThat(cache.size()).isEqualTo(1);
         cache.invalidateDriver("TR-EV", "drv_2");
         assertThat(cache.size()).isZero();
+
+        // CON-94: cover blank/null fail-closed lookups, safeguard version precedence, and revocation superseding.
+        assertThat(store.findLatestGrant(" ", "drv_2", "hubject", "P")).isEmpty();
+        assertThat(store.findLatestRevocationForDriverPurpose(" ", "drv_2", "P")).isEmpty();
+        assertThat(store.findLatestRevocationForDriverPurpose("tr-ev", "drv-missing", "P")).isEmpty();
+        assertThat(store.isSupersededByRevocation(null)).isFalse();
+        assertThat(ConsentReadModelStore.isGrantSuperseded(null, gHubject, now)).isTrue();
+        assertThat(ConsentReadModelStore.isGrantSuperseded(revokedNoTs, UUID.randomUUID(), null)).isTrue();
+        assertThat(store.hasOtherActivePurposeGrant(" ", "drv_2", "hubject", "P")).isFalse();
+        assertThat(store.hasOtherActivePurposeGrant("tr-ev", "drv-none", "hubject", "P")).isFalse();
+        assertThat(store.findSafeguard(" ", "hubject", null)).isEmpty();
+        assertThat(store.findSafeguard("tr-ev", "hub-none", null)).isEmpty();
+
+        com.evpnc.consent.decision.model.SafeguardProjection sgSuspended =
+                new com.evpnc.consent.decision.model.SafeguardProjection(
+                        sgHubject, "tr-ev", 2L, "hubject", "DE", "SCC",
+                        com.evpnc.consent.decision.model.SafeguardStatus.SUSPENDED, "REF-2",
+                        now.minusSeconds(60), now.plusSeconds(3600), now);
+        store.upsertSafeguard(sgSuspended);
+        // Same version ACTIVE must not override SUSPENDED; older version must not override newer version.
+        com.evpnc.consent.decision.model.SafeguardProjection sgActiveSameVer =
+                new com.evpnc.consent.decision.model.SafeguardProjection(
+                        sgHubject, "tr-ev", 2L, "hubject", "DE", "SCC",
+                        com.evpnc.consent.decision.model.SafeguardStatus.ACTIVE, "REF-2",
+                        now.minusSeconds(60), now.plusSeconds(3600), now);
+        assertThat(store.upsertSafeguard(sgActiveSameVer).status())
+                .isEqualTo(com.evpnc.consent.decision.model.SafeguardStatus.SUSPENDED);
+        com.evpnc.consent.decision.model.SafeguardProjection sgOlder =
+                new com.evpnc.consent.decision.model.SafeguardProjection(
+                        sgHubject, "tr-ev", 1L, "hubject", "DE", "SCC",
+                        com.evpnc.consent.decision.model.SafeguardStatus.ACTIVE, "REF-1",
+                        now.minusSeconds(60), now.plusSeconds(3600), now);
+        assertThat(store.upsertSafeguard(sgOlder).version()).isEqualTo(2L);
+        assertThat(store.findSafeguard("tr-ev", "hubject", null)).isPresent();
     }
 }

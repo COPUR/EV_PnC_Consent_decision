@@ -51,7 +51,11 @@ class PostgresTenantBrandingRepositoryTest {
         repo.initializeSchema();
         assertThat(executedSql).hasSize(2);
         assertThat(executedSql.get(0)).contains("pg_advisory_xact_lock");
-        assertThat(executedSql.get(1)).contains("CREATE TABLE IF NOT EXISTS public.tenant_branding");
+        assertThat(executedSql.get(1))
+                .contains("CREATE TABLE IF NOT EXISTS public.tenant_branding")
+                .contains("CHECK (char_length(tenant_id) >= 2)")
+                .contains("CHECK (primary_color ~ '^#[0-9A-F]{6}$')")
+                .contains("CHECK (accent_color ~ '^#[0-9A-F]{6}$')");
 
         TenantBranding stored = repo.upsert(expected);
         assertThat(stored).isEqualTo(expected);
@@ -107,6 +111,9 @@ class PostgresTenantBrandingRepositoryTest {
         assertThatThrownBy(() -> new PostgresTenantBrandingRepository(" ", "user", "pass"))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("DATABASE_URL");
+        assertThatThrownBy(() -> new PostgresTenantBrandingRepository("jdbc:mysql://db-host:3306/evpnc", "u", "p"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("jdbc:postgresql:");
     }
 
     @Test
@@ -195,6 +202,27 @@ class PostgresTenantBrandingRepositoryTest {
                 .isNotEqualTo(TenantBrandingController.buildFingerprint("emsp-alpha", r2));
         assertThat(TenantBrandingController.buildFingerprint("emsp-alpha", null))
                 .contains("null;");
+
+        // Direct controller boundary & Micrometer counter defense-in-depth checks.
+        SimpleMeterRegistry ctrlMetrics = new SimpleMeterRegistry();
+        com.evpnc.consent.decision.projection.ConsentReadModelStore readModel =
+                new com.evpnc.consent.decision.projection.ConsentReadModelStore(
+                        new com.evpnc.consent.decision.cache.BoundedDecisionCache(
+                                10, java.time.Clock.systemUTC()));
+        com.evpnc.consent.decision.persistence.PostgresRedisConsentStore consentStore =
+                new com.evpnc.consent.decision.persistence.PostgresRedisConsentStore(
+                        readModel, "", "", "", false, "");
+        com.evpnc.consent.decision.shared.CommandIdempotencyCache idem =
+                new com.evpnc.consent.decision.shared.CommandIdempotencyCache(
+                        true, 10, 60L, java.time.Clock.systemUTC(), ctrlMetrics);
+        TenantBrandingController controller = new TenantBrandingController(
+                store, consentStore, idem, java.time.Clock.systemUTC(), null);
+        assertThatThrownBy(() -> controller.getBranding("emsp-beta", "emsp-alpha"))
+                .isInstanceOf(DecisionApiException.class)
+                .satisfies(ex -> assertThat(((DecisionApiException) ex).status()).isEqualTo(HttpStatus.FORBIDDEN));
+        assertThatThrownBy(() -> controller.getBranding("emsp-alpha", " "))
+                .isInstanceOf(DecisionApiException.class)
+                .satisfies(ex -> assertThat(((DecisionApiException) ex).status()).isEqualTo(HttpStatus.BAD_REQUEST));
     }
 
     private static Connection stubConnection(
